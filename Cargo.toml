@@ -551,7 +551,7 @@ web-sys = "0.3"
 console_error_panic_hook = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-quick-xml = { package = "oxixml-quickxml-compat", version = "0.1.2" }
+quick-xml = { package = "oxixml-quickxml-compat", version = "0.1.3" }
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.10.2"
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
