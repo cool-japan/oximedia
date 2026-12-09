@@ -596,7 +596,7 @@ azure_storage_blobs = { version = "1.0", package = "azure_storage_blob", default
 
 # Google Cloud
 google-cloud-storage = "1.15"
-scirs2-core = { version = "0.6.5", features = ["random", "linalg", "simd"] }
+scirs2-core = { version = "0.6.6", features = ["random", "linalg", "simd"] }
 # oxifft's default features are ["std", "threading"], and `threading` (rayon)
 # is a hard `compile_error!` on wasm32 (oxifft 0.4.2 src/lib.rs:122). Keep the
 # shared baseline at `std` only so every crate stays wasm32-buildable, and let
