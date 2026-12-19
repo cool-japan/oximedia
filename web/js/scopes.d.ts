@@ -153,8 +153,13 @@ export interface ScopeQcSummary {
   chromaP95: number;
   chromaMax: number;
   excursionPct: number;
+  codeRangeExcursionPct: number;
+  shadowCount: number;
+  midtoneCount: number;
+  highlightCount: number;
   skinFraction: number;
   skinHueDeviation: number;
+  skinSampleCount: number;
 }
 
 export default Scopes;

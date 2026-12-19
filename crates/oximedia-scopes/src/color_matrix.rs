@@ -57,19 +57,25 @@ impl ColorMatrix {
     }
 }
 
-/// Encoded signal range used for legal-level QC thresholds.
+/// Signal-range policy applied to full-range RGB-derived Y′CbCr codes.
+///
+/// Scope conversion kernels emit full-range codes (`Y=0` black, `Y=255` white).
+/// [`Self::Legal`] maps those codes into studio swing before comparing against
+/// broadcast limits, so in-range RGB (including black, white, and 100% bars)
+/// is not falsely reported as crushed, clipped, or out of range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SignalRange {
-    /// Full range: luma and chroma occupy `0..=255`.
+    /// Full range: compare converted codes against `0..=255`.
     #[default]
     Full,
-    /// Broadcast legal / studio swing: luma `16..=235`, chroma `16..=240`.
+    /// Broadcast legal / studio swing after mapping full-range codes:
+    /// luma `16..=235`, chroma `16..=240`.
     Legal,
 }
 
 impl SignalRange {
-    /// Inclusive luma crush / clip thresholds `(black, white)`.
+    /// Inclusive luma limits `(black, white)` in the selected encoding.
     #[must_use]
     pub const fn luma_limits(self) -> (u8, u8) {
         match self {
@@ -78,12 +84,38 @@ impl SignalRange {
         }
     }
 
-    /// Inclusive chroma legal limits `(min, max)`.
+    /// Inclusive chroma limits `(min, max)` in the selected encoding.
     #[must_use]
     pub const fn chroma_limits(self) -> (u8, u8) {
         match self {
             Self::Full => (0, 255),
             Self::Legal => (16, 240),
+        }
+    }
+
+    /// Maps a full-range luma code into this range's encoding.
+    #[must_use]
+    pub fn map_luma(self, y: u8) -> u8 {
+        match self {
+            Self::Full => y,
+            Self::Legal => 16 + ((u16::from(y) * 219 + 127) / 255) as u8,
+        }
+    }
+
+    /// Maps a full-range chroma code into this range's encoding.
+    #[must_use]
+    pub fn map_chroma(self, c: u8) -> u8 {
+        match self {
+            Self::Full => c,
+            Self::Legal => {
+                let delta = i32::from(c) - 128;
+                let scaled = if delta >= 0 {
+                    (delta * 224 + 127) / 255
+                } else {
+                    -(((-delta) * 224 + 127) / 255)
+                };
+                (128 + scaled).clamp(0, 255) as u8
+            }
         }
     }
 

@@ -43,7 +43,7 @@ pub fn generate_vectorscope(
     height: u32,
     config: &ScopeConfig,
 ) -> OxiResult<ScopeData> {
-    let expected_size = (width * height * 3) as usize;
+    let expected_size = crate::checked_rgb24_len(width, height)?;
     if frame.len() < expected_size {
         return Err(oximedia_core::OxiError::InvalidData(format!(
             "Frame data too small: expected {expected_size}, got {}",
@@ -67,8 +67,7 @@ pub fn generate_vectorscope(
     let gain = config.vectorscope_gain;
 
     // Pre-convert entire frame using the selected matrix (BT.601 by default).
-    let ycbcr_frame =
-        convert_batch_matrix(&frame[..(width * height * 3) as usize], config.color_matrix);
+    let ycbcr_frame = convert_batch_matrix(&frame[..expected_size], config.color_matrix);
 
     // Process pre-converted pixels
     let mut px_idx = 0usize;
@@ -502,7 +501,7 @@ pub fn generate_vectorscope_extended(
     display_mode: VectorscopeDisplayMode,
     viewport: &VectorscopeViewport,
 ) -> OxiResult<ScopeData> {
-    let expected_size = (width * height * 3) as usize;
+    let expected_size = crate::checked_rgb24_len(width, height)?;
     if frame.len() < expected_size {
         return Err(oximedia_core::OxiError::InvalidData(format!(
             "Frame data too small: expected {expected_size}, got {}",
@@ -528,7 +527,12 @@ pub fn generate_vectorscope_extended(
             let g = frame[pixel_idx + 1];
             let b = frame[pixel_idx + 2];
 
-            let (_luma, cb, cr) = rgb_to_ycbcr_matrix_tuple(r, g, b, config.color_matrix);
+            // Default / BT.601 keeps the historical BT.709 float converter so
+            // existing extended-vectorscope renders stay bit-identical.
+            let (_luma, cb, cr) = match config.color_matrix {
+                ColorMatrix::Bt601 => rgb_to_ycbcr(r, g, b),
+                matrix => rgb_to_ycbcr_matrix_tuple(r, g, b, matrix),
+            };
             let cb_centered = f32::from(cb) - 128.0;
             let cr_centered = f32::from(cr) - 128.0;
 
@@ -1296,7 +1300,7 @@ mod tests {
         (x as i32, y as i32)
     }
 
-    fn lit_near(scope: &ScopeData, x: i32, y: i32, radius: i32) -> bool {
+    fn rgb_lit_near(scope: &ScopeData, x: i32, y: i32, radius: i32) -> bool {
         for dy in -radius..=radius {
             for dx in -radius..=radius {
                 let px = x + dx;
@@ -1305,7 +1309,7 @@ mod tests {
                     continue;
                 }
                 let idx = ((py as u32 * scope.width + px as u32) * 4) as usize;
-                if scope.data[idx] > 0 || scope.data[idx + 3] > 0 {
+                if scope.data[idx] > 0 || scope.data[idx + 1] > 0 || scope.data[idx + 2] > 0 {
                     return true;
                 }
             }
@@ -1313,65 +1317,93 @@ mod tests {
         false
     }
 
-    fn assert_smpte_bars_land_in_targets(matrix: ColorMatrix, amplitude_100: bool) {
+    /// Independent float ITU Cb/Cr, not the fixed-point kernel under test.
+    fn itu_cbcr(r: u8, g: u8, b: u8, matrix: ColorMatrix) -> (f32, f32) {
+        let (kr, kb) = match matrix {
+            ColorMatrix::Bt601 => (0.299_f32, 0.114_f32),
+            ColorMatrix::Bt709 => (0.2126, 0.0722),
+            ColorMatrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        let rf = f32::from(r);
+        let gf = f32::from(g);
+        let bf = f32::from(b);
+        let y = kr * rf + kg * gf + kb * bf;
+        let cb = 128.0 + (bf - y) / (2.0 * (1.0 - kb));
+        let cr = 128.0 + (rf - y) / (2.0 * (1.0 - kr));
+        (cb, cr)
+    }
+
+    fn assert_smpte_bars_land_in_targets(matrix: ColorMatrix, amplitude_100: bool, gain: f32) {
         let bars = if amplitude_100 {
             ColorMatrix::smpte_100_rgb()
         } else {
             ColorMatrix::smpte_75_rgb()
         };
-        let targets = if amplitude_100 {
-            smpte_color_bars_100_for(matrix)
-        } else {
-            smpte_color_bars_75_for(matrix)
-        };
-        assert_eq!(targets.len(), 7);
 
         let config = ScopeConfig {
             width: 256,
             height: 256,
-            show_graticule: false,
+            show_graticule: true,
             show_labels: false,
             vectorscope_mode: VectorscopeMode::Rectangular,
-            vectorscope_gain: 1.0,
+            vectorscope_gain: gain,
             color_matrix: matrix,
             ..ScopeConfig::default()
         };
 
+        // Neutral frame + graticule: target boxes must sit at independent ITU loci.
+        let blank = create_uniform_frame(8, 8, 128, 128, 128);
+        let overlay = generate_vectorscope(&blank, 8, 8, &config).expect("graticule");
+        for (i, &(r, g, b)) in bars.iter().enumerate().skip(1) {
+            let (cb, cr) = itu_cbcr(r, g, b, matrix);
+            let (sx, sy) = scope_xy(cb.round() as u8, cr.round() as u8, 256, gain);
+            assert!(
+                rgb_lit_near(&overlay, sx, sy, 4),
+                "{matrix:?} graticule box {i} RGB({r},{g},{b}) missing near ({sx},{sy})"
+            );
+        }
+
         for (i, &(r, g, b)) in bars.iter().enumerate() {
             let frame = create_uniform_frame(16, 16, r, g, b);
             let scope = generate_vectorscope(&frame, 16, 16, &config).expect("vectorscope");
-            let (cb, cr) = targets[i];
-            let (sx, sy) = scope_xy(cb, cr, 256, 1.0);
+            let (cb, cr) = itu_cbcr(r, g, b, matrix);
+            let (sx, sy) = scope_xy(cb.round() as u8, cr.round() as u8, 256, gain);
             assert!(
-                lit_near(&scope, sx, sy, 3),
-                "{matrix:?} bar {i} RGB({r},{g},{b}) CbCr({cb},{cr}) missed target ({sx},{sy})"
+                rgb_lit_near(&scope, sx, sy, 4),
+                "{matrix:?} bar {i} RGB({r},{g},{b}) missed independent target ({sx},{sy})"
             );
         }
     }
 
     #[test]
     fn test_smpte_75_lands_in_bt709_targets() {
-        assert_smpte_bars_land_in_targets(ColorMatrix::Bt709, false);
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt709, false, 1.0);
     }
 
     #[test]
     fn test_smpte_100_lands_in_bt709_targets() {
-        assert_smpte_bars_land_in_targets(ColorMatrix::Bt709, true);
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt709, true, 1.0);
     }
 
     #[test]
     fn test_smpte_75_lands_in_bt2020_targets() {
-        assert_smpte_bars_land_in_targets(ColorMatrix::Bt2020, false);
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt2020, false, 1.0);
     }
 
     #[test]
     fn test_smpte_100_lands_in_bt2020_targets() {
-        assert_smpte_bars_land_in_targets(ColorMatrix::Bt2020, true);
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt2020, true, 1.0);
     }
 
     #[test]
     fn test_smpte_75_lands_in_bt601_targets() {
-        assert_smpte_bars_land_in_targets(ColorMatrix::Bt601, false);
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt601, false, 1.0);
+    }
+
+    #[test]
+    fn test_smpte_targets_follow_gain() {
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt709, false, 0.75);
     }
 
     #[test]

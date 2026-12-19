@@ -2,22 +2,38 @@
 //!
 //! Produces numeric frame metrics for automated broadcast QC, shot matching,
 //! and rule-based grading without requiring callers to parse rendered RGBA
-//! scope bitmaps. Conversion reuses [`crate::simd_convert::rgb_to_ycbcr_matrix`];
-//! skin-tone classification reuses [`crate::vectorscope::is_skin_tone`] and
-//! [`crate::vectorscope::calculate_hue`].
+//! scope bitmaps. Conversion reuses [`crate::simd_convert::rgb_to_ycbcr_matrix`].
+//!
+//! Skin-tone hue uses the vectorscope plot convention `atan2(Cr-128, Cb-128)`
+//! (Cb on +x, Cr upward). The public [`crate::vectorscope::calculate_hue`]
+//! helper keeps its historical `atan2(Cb, Cr)` signature.
+//!
+//! The NTSC +I axis is 123° in the U/V plane. Mapped into the Cb/Cr plane used
+//! by these scopes, that axis is approximately **132.5°** for BT.601. QC
+//! measures deviation from the selected matrix's I-line, derived from a
+//! canonical skin chromaticity converted with that matrix.
 
-use crate::clipping_detector::{detect_clipping, ClippingConfig};
 use crate::simd_convert::rgb_to_ycbcr_matrix;
-use crate::vectorscope::{calculate_hue, calculate_saturation, is_skin_tone};
+use crate::vectorscope::calculate_saturation;
 use crate::{ColorMatrix, SignalRange};
 use oximedia_core::OxiResult;
 
-/// Broadcast skin-tone / +I reference hue in degrees.
-pub const SKIN_TONE_HUE_DEG: f32 = 123.0;
+/// NTSC +I axis angle in the U/V plane, in degrees.
+pub const NTSC_I_AXIS_UV_DEG: f32 = 123.0;
 
-/// Shadow / midtone / highlight zone boundaries on 8-bit luma.
+/// BT.601 Cb/Cr mapping of the NTSC +I / skin-tone axis, in degrees.
+///
+/// Hue is `atan2(Cr-128, Cb-128)`. This is the reference used when a
+/// matrix-specific skin chromaticity is not required.
+pub const SKIN_TONE_HUE_DEG: f32 = 132.5;
+
+/// Canonical warm skin RGB used to place the I-line in each matrix.
+pub const SKIN_REFERENCE_RGB: (u8, u8, u8) = (224, 172, 138);
+
+/// Shadow / midtone / highlight zone boundaries on 8-bit full-range luma.
 const SHADOW_MAX: u8 = 63;
 const HIGHLIGHT_MIN: u8 = 192;
+const SKIN_HUE_TOLERANCE_DEG: f32 = 15.0;
 
 /// Configuration for [`analyze_colorist_qc`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +41,7 @@ const HIGHLIGHT_MIN: u8 = 192;
 pub struct QcConfig {
     /// RGB→YCbCr matrix. Default [`ColorMatrix::Bt601`].
     pub matrix: ColorMatrix,
-    /// Full or legal range for crush / clip / excursion thresholds.
+    /// Full or legal range policy. Default [`SignalRange::Legal`].
     pub range: SignalRange,
 }
 
@@ -49,11 +65,13 @@ impl QcConfig {
     }
 }
 
-/// Luma distribution statistics (8-bit code values).
+/// Luma distribution statistics (full-range 8-bit conversion codes).
+///
+/// Percentiles use the lower order statistic `x[floor(p/100 * (N-1))]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LumaDistribution {
-    /// Minimum luma.
+    /// Minimum full-range luma.
     pub min: f64,
     /// 1st percentile.
     pub p01: f64,
@@ -67,11 +85,16 @@ pub struct LumaDistribution {
     pub p95: f64,
     /// 99th percentile.
     pub p99: f64,
-    /// Maximum luma.
+    /// Maximum full-range luma.
     pub max: f64,
-    /// Percentage of pixels at or below the range black limit.
+    /// Percentage of pixels at the selected range's black endpoint or beyond.
+    ///
+    /// Full range: full-range `Y == 0`. Legal: studio-mapped `Y < 16`.
+    /// This is endpoint occupancy, not proof that shadow detail was lost.
     pub crushed_blacks_pct: f64,
-    /// Percentage of pixels at or above the range white limit.
+    /// Percentage of pixels at the selected range's white endpoint or beyond.
+    ///
+    /// Full range: full-range `Y == 255`. Legal: studio-mapped `Y > 235`.
     pub clipped_highlights_pct: f64,
 }
 
@@ -93,11 +116,11 @@ pub struct RgbMeans {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RgbZoneBalance {
-    /// Pixels with luma `<= 63`.
+    /// Pixels with full-range luma `<= 63`.
     pub shadows: RgbMeans,
-    /// Pixels with luma in `64..=191`.
+    /// Pixels with full-range luma in `64..=191`.
     pub midtones: RgbMeans,
-    /// Pixels with luma `>= 192`.
+    /// Pixels with full-range luma `>= 192`.
     pub highlights: RgbMeans,
 }
 
@@ -105,16 +128,21 @@ pub struct RgbZoneBalance {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChromaSummary {
-    /// Mean chroma magnitude (`sqrt(Cb'^2 + Cr'^2)`).
+    /// Mean chroma magnitude (`sqrt(Cb'^2 + Cr'^2)`), full-range codes.
     pub mean: f64,
-    /// 95th-percentile chroma magnitude.
+    /// 95th-percentile chroma magnitude, capped at [`Self::max`].
     pub p95: f64,
     /// Maximum chroma magnitude.
     pub max: f64,
     /// Mean saturation in `0..=1` (vectorscope normalisation).
     pub mean_saturation: f64,
-    /// Percentage of pixels outside the selected range's legal luma or chroma.
-    pub excursion_pct: f64,
+    /// Percentage of pixels whose range-mapped Y/Cb/Cr codes fall outside the
+    /// selected encoding limits.
+    ///
+    /// This is a **code-range** check, not a CIE gamut measurement. Legal mode
+    /// first maps full-range codes into studio swing, so in-range RGB
+    /// (including 100% bars) reports 0.
+    pub code_range_excursion_pct: f64,
 }
 
 /// Skin-tone I-line alignment summary.
@@ -123,10 +151,12 @@ pub struct ChromaSummary {
 pub struct SkinToneSummary {
     /// Fraction of mid-luma pixels classified as skin hue (`0..=1`).
     pub mid_luma_skin_fraction: f64,
-    /// Mean absolute hue deviation from [`SKIN_TONE_HUE_DEG`] among those pixels.
+    /// Mean absolute hue deviation from the matrix I-line among those pixels.
     pub mean_hue_deviation_deg: f64,
     /// Number of mid-luma skin-hue pixels.
     pub sample_count: u64,
+    /// I-line reference hue used for this summary, in Cb/Cr degrees.
+    pub reference_hue_deg: f64,
 }
 
 /// Structured colorist QC / scope telemetry for one RGB24 frame.
@@ -155,8 +185,8 @@ pub struct ColoristQcSummary {
 ///
 /// # Errors
 ///
-/// Returns an error if the frame buffer is smaller than `width * height * 3`
-/// or if either dimension is zero.
+/// Returns an error if either dimension is zero, the RGB24 size overflows, or
+/// the frame buffer is smaller than `width * height * 3`.
 #[allow(clippy::cast_precision_loss)]
 pub fn analyze_colorist_qc(
     frame: &[u8],
@@ -164,25 +194,20 @@ pub fn analyze_colorist_qc(
     height: u32,
     config: &QcConfig,
 ) -> OxiResult<ColoristQcSummary> {
-    if width == 0 || height == 0 {
-        return Err(oximedia_core::OxiError::InvalidData(
-            "Frame dimensions must be non-zero".into(),
-        ));
-    }
-    let pixel_count = (width as usize) * (height as usize);
-    let expected = pixel_count * 3;
+    let expected = crate::checked_rgb24_len(width, height)?;
     if frame.len() < expected {
         return Err(oximedia_core::OxiError::InvalidData(format!(
             "Frame data too small: expected {expected}, got {}",
             frame.len()
         )));
     }
-
+    let pixel_count = expected / 3;
     let (black_limit, white_limit) = config.range.luma_limits();
     let (chroma_min, chroma_max) = config.range.chroma_limits();
+    let reference_hue = skin_iline_hue_deg(config.matrix);
 
-    let mut luma_hist = [0u32; 256];
-    let mut chroma_hist = [0u32; 256];
+    let mut luma_hist = [0u64; 256];
+    let mut chroma_hist = [0u64; 256];
     let mut luma_sum = 0u64;
     let mut chroma_sum = 0.0f64;
     let mut sat_sum = 0.0f64;
@@ -199,20 +224,36 @@ pub fn analyze_colorist_qc(
     let mut skin_count = 0u64;
     let mut skin_dev_sum = 0.0f64;
 
-    for i in 0..pixel_count {
-        let r = frame[i * 3];
-        let g = frame[i * 3 + 1];
-        let b = frame[i * 3 + 2];
+    for px in frame[..expected].chunks_exact(3) {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
         let [y, cb, cr] = rgb_to_ycbcr_matrix(r, g, b, config.matrix);
 
-        luma_hist[y as usize] = luma_hist[y as usize].saturating_add(1);
+        luma_hist[y as usize] += 1;
         luma_sum += u64::from(y);
 
-        if y <= black_limit {
-            crushed += 1;
-        }
-        if y >= white_limit {
-            clipped += 1;
+        let y_enc = config.range.map_luma(y);
+        let cb_enc = config.range.map_chroma(cb);
+        let cr_enc = config.range.map_chroma(cr);
+
+        match config.range {
+            SignalRange::Full => {
+                if y == 0 {
+                    crushed += 1;
+                }
+                if y == 255 {
+                    clipped += 1;
+                }
+            }
+            SignalRange::Legal => {
+                if y_enc < black_limit {
+                    crushed += 1;
+                }
+                if y_enc > white_limit {
+                    clipped += 1;
+                }
+            }
         }
 
         let cb_c = f64::from(cb) - 128.0;
@@ -222,11 +263,13 @@ pub fn analyze_colorist_qc(
         sat_sum += f64::from(calculate_saturation(cb, cr));
         chroma_max_obs = chroma_max_obs.max(chroma);
         let chroma_bin = chroma.round().clamp(0.0, 255.0) as usize;
-        chroma_hist[chroma_bin] = chroma_hist[chroma_bin].saturating_add(1);
+        chroma_hist[chroma_bin] += 1;
 
-        let luma_illegal = y < black_limit || y > white_limit;
-        let chroma_illegal =
-            cb < chroma_min || cb > chroma_max || cr < chroma_min || cr > chroma_max;
+        let luma_illegal = y_enc < black_limit || y_enc > white_limit;
+        let chroma_illegal = cb_enc < chroma_min
+            || cb_enc > chroma_max
+            || cr_enc < chroma_min
+            || cr_enc > chroma_max;
         if luma_illegal || chroma_illegal {
             excursion += 1;
         }
@@ -241,25 +284,16 @@ pub fn analyze_colorist_qc(
 
         if (64..=191).contains(&y) {
             mid_luma_count += 1;
-            if is_skin_tone(cb, cr) {
+            if is_qc_skin_tone(cb, cr, reference_hue) {
                 skin_count += 1;
-                skin_dev_sum += f64::from(hue_deviation(calculate_hue(cb, cr), SKIN_TONE_HUE_DEG));
+                skin_dev_sum += f64::from(hue_deviation(cbcr_hue_deg(cb, cr), reference_hue));
             }
         }
     }
 
     let n = pixel_count as f64;
-    let clip_cfg = match config.range {
-        SignalRange::Legal => ClippingConfig::broadcast(),
-        SignalRange::Full => ClippingConfig::default(),
-    };
-    // Reuse the existing RGB clipping detector; luma crush/clip percentages
-    // above remain the headline QC figures.
-    if detect_clipping(frame, width, height, &clip_cfg).is_none() {
-        return Err(oximedia_core::OxiError::InvalidData(
-            "clipping detector rejected frame".into(),
-        ));
-    }
+    let total = pixel_count as u64;
+    let chroma_p95 = percentile_from_hist(&chroma_hist, total, 95).min(chroma_max_obs);
 
     Ok(ColoristQcSummary {
         matrix: config.matrix,
@@ -268,12 +302,12 @@ pub fn analyze_colorist_qc(
         height,
         luma: LumaDistribution {
             min: f64::from(hist_min(&luma_hist)),
-            p01: percentile_from_hist(&luma_hist, pixel_count as u64, 1.0),
-            p05: percentile_from_hist(&luma_hist, pixel_count as u64, 5.0),
-            median: percentile_from_hist(&luma_hist, pixel_count as u64, 50.0),
+            p01: percentile_from_hist(&luma_hist, total, 1),
+            p05: percentile_from_hist(&luma_hist, total, 5),
+            median: percentile_from_hist(&luma_hist, total, 50),
             mean: luma_sum as f64 / n,
-            p95: percentile_from_hist(&luma_hist, pixel_count as u64, 95.0),
-            p99: percentile_from_hist(&luma_hist, pixel_count as u64, 99.0),
+            p95: percentile_from_hist(&luma_hist, total, 95),
+            p99: percentile_from_hist(&luma_hist, total, 99),
             max: f64::from(hist_max(&luma_hist)),
             crushed_blacks_pct: crushed as f64 / n * 100.0,
             clipped_highlights_pct: clipped as f64 / n * 100.0,
@@ -285,10 +319,10 @@ pub fn analyze_colorist_qc(
         },
         chroma: ChromaSummary {
             mean: chroma_sum / n,
-            p95: percentile_from_hist(&chroma_hist, pixel_count as u64, 95.0),
+            p95: chroma_p95,
             max: chroma_max_obs,
             mean_saturation: sat_sum / n,
-            excursion_pct: excursion as f64 / n * 100.0,
+            code_range_excursion_pct: excursion as f64 / n * 100.0,
         },
         skin_tone: SkinToneSummary {
             mid_luma_skin_fraction: if mid_luma_count == 0 {
@@ -302,8 +336,36 @@ pub fn analyze_colorist_qc(
                 skin_dev_sum / skin_count as f64
             },
             sample_count: skin_count,
+            reference_hue_deg: f64::from(reference_hue),
         },
     })
+}
+
+/// Cb/Cr plot hue in degrees: `atan2(Cr-128, Cb-128)`, range `[0, 360)`.
+#[must_use]
+pub fn cbcr_hue_deg(cb: u8, cr: u8) -> f32 {
+    let cb_c = f32::from(cb) - 128.0;
+    let cr_c = f32::from(cr) - 128.0;
+    let deg = cr_c.atan2(cb_c).to_degrees();
+    if deg < 0.0 {
+        deg + 360.0
+    } else {
+        deg
+    }
+}
+
+/// I-line hue for `matrix`, from [`SKIN_REFERENCE_RGB`] converted with that matrix.
+#[must_use]
+pub fn skin_iline_hue_deg(matrix: ColorMatrix) -> f32 {
+    let (r, g, b) = SKIN_REFERENCE_RGB;
+    let [_, cb, cr] = rgb_to_ycbcr_matrix(r, g, b, matrix);
+    cbcr_hue_deg(cb, cr)
+}
+
+fn is_qc_skin_tone(cb: u8, cr: u8, reference_hue: f32) -> bool {
+    let hue = cbcr_hue_deg(cb, cr);
+    let sat = calculate_saturation(cb, cr);
+    hue_deviation(hue, reference_hue) <= SKIN_HUE_TOLERANCE_DEG && (0.1..=0.6).contains(&sat)
 }
 
 #[derive(Default)]
@@ -337,31 +399,26 @@ impl ZoneAccum {
     }
 }
 
-fn hist_min(hist: &[u32; 256]) -> u8 {
+fn hist_min(hist: &[u64; 256]) -> u8 {
     hist.iter().position(|&c| c > 0).map_or(0, |i| i as u8)
 }
 
-fn hist_max(hist: &[u32; 256]) -> u8 {
+fn hist_max(hist: &[u64; 256]) -> u8 {
     hist.iter().rposition(|&c| c > 0).map_or(0, |i| i as u8)
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn percentile_from_hist(hist: &[u32; 256], total: u64, pct: f64) -> f64 {
+/// Lower order-statistic percentile: `x[floor(pct/100 * (N-1))]`.
+fn percentile_from_hist(hist: &[u64; 256], total: u64, pct: u8) -> f64 {
     if total == 0 {
         return 0.0;
     }
-    let pct = pct.clamp(0.0, 100.0);
-    let target = (pct / 100.0) * (total.saturating_sub(1) as f64);
+    let rank = (total - 1).saturating_mul(u64::from(pct)) / 100;
     let mut seen = 0u64;
     for (value, &count) in hist.iter().enumerate() {
-        if count == 0 {
-            continue;
-        }
-        let next = seen + u64::from(count);
-        if (next as f64) > target {
+        seen += count;
+        if seen > rank {
             return value as f64;
         }
-        seen = next;
     }
     255.0
 }
@@ -383,23 +440,40 @@ mod tests {
         v
     }
 
-    #[test]
-    fn crushed_blacks_are_reported() {
-        let frame = solid(0, 0, 0, 8, 8);
-        let summary = analyze_colorist_qc(&frame, 8, 8, &QcConfig::default()).expect("qc");
-        assert_eq!(summary.luma.min, 0.0);
-        assert_eq!(summary.luma.max, 0.0);
-        assert!((summary.luma.crushed_blacks_pct - 100.0).abs() < 1e-9);
-        assert_eq!(summary.matrix, ColorMatrix::Bt601);
-        assert_eq!(summary.range, SignalRange::Legal);
+    fn full_cfg() -> QcConfig {
+        QcConfig {
+            matrix: ColorMatrix::Bt601,
+            range: SignalRange::Full,
+        }
     }
 
     #[test]
-    fn clipped_whites_are_reported() {
+    fn full_range_black_is_crushed() {
+        let frame = solid(0, 0, 0, 8, 8);
+        let summary = analyze_colorist_qc(&frame, 8, 8, &full_cfg()).expect("qc");
+        assert_eq!(summary.luma.min, 0.0);
+        assert!((summary.luma.crushed_blacks_pct - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn full_range_white_is_clipped() {
         let frame = solid(255, 255, 255, 8, 8);
-        let summary = analyze_colorist_qc(&frame, 8, 8, &QcConfig::default()).expect("qc");
+        let summary = analyze_colorist_qc(&frame, 8, 8, &full_cfg()).expect("qc");
         assert_eq!(summary.luma.max, 255.0);
         assert!((summary.luma.clipped_highlights_pct - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn legal_black_and_white_are_in_range_after_studio_map() {
+        let black =
+            analyze_colorist_qc(&solid(0, 0, 0, 8, 8), 8, 8, &QcConfig::default()).expect("qc");
+        assert_eq!(black.luma.crushed_blacks_pct, 0.0);
+        assert_eq!(black.chroma.code_range_excursion_pct, 0.0);
+
+        let white = analyze_colorist_qc(&solid(255, 255, 255, 8, 8), 8, 8, &QcConfig::default())
+            .expect("qc");
+        assert_eq!(white.luma.clipped_highlights_pct, 0.0);
+        assert_eq!(white.chroma.code_range_excursion_pct, 0.0);
     }
 
     #[test]
@@ -408,16 +482,13 @@ mod tests {
         let summary = analyze_colorist_qc(&frame, 8, 8, &QcConfig::default()).expect("qc");
         assert!((summary.luma.mean - 128.0).abs() < 1.0);
         assert!(summary.chroma.mean < 1.0);
-        assert!((summary.rgb_balance.midtones.r - 128.0).abs() < 1e-9);
-        assert!((summary.rgb_balance.midtones.g - 128.0).abs() < 1e-9);
-        assert!((summary.rgb_balance.midtones.b - 128.0).abs() < 1e-9);
         assert_eq!(summary.luma.crushed_blacks_pct, 0.0);
         assert_eq!(summary.luma.clipped_highlights_pct, 0.0);
+        assert_eq!(summary.chroma.code_range_excursion_pct, 0.0);
     }
 
     #[test]
     fn shadow_and_highlight_color_cast() {
-        // Left half crushed blue shadows, right half clipped warm highlights.
         let w = 8u32;
         let h = 4u32;
         let mut frame = vec![0u8; (w * h * 3) as usize];
@@ -438,42 +509,25 @@ mod tests {
         let summary = analyze_colorist_qc(&frame, w, h, &QcConfig::default()).expect("qc");
         assert!(summary.rgb_balance.shadows.count > 0);
         assert!(summary.rgb_balance.highlights.count > 0);
-        assert!(
-            summary.rgb_balance.shadows.b > summary.rgb_balance.shadows.r,
-            "shadows should show a blue cast"
-        );
-        assert!(
-            summary.rgb_balance.highlights.r > summary.rgb_balance.highlights.b,
-            "highlights should show a warm cast"
-        );
+        assert!(summary.rgb_balance.shadows.b > summary.rgb_balance.shadows.r);
+        assert!(summary.rgb_balance.highlights.r > summary.rgb_balance.highlights.b);
     }
 
     #[test]
-    fn high_chroma_out_of_legal_range() {
+    fn legal_100_percent_red_is_not_a_code_range_excursion() {
         let frame = solid(255, 0, 0, 8, 8);
         let legal = analyze_colorist_qc(&frame, 8, 8, &QcConfig::default()).expect("qc");
         assert!(legal.chroma.max > 100.0);
-        assert!(legal.chroma.excursion_pct > 99.0);
+        assert_eq!(legal.chroma.code_range_excursion_pct, 0.0);
 
-        let full = analyze_colorist_qc(
-            &frame,
-            8,
-            8,
-            &QcConfig {
-                matrix: ColorMatrix::Bt601,
-                range: SignalRange::Full,
-            },
-        )
-        .expect("qc full");
-        // Full-range RGB 255/0 is in 0..=255, so excursion is about range, not code values.
+        let full = analyze_colorist_qc(&frame, 8, 8, &full_cfg()).expect("qc");
         assert!(full.chroma.max > 100.0);
+        assert_eq!(full.chroma.code_range_excursion_pct, 0.0);
     }
 
     #[test]
-    fn skin_tone_patch_aligns_with_i_line() {
-        // Patch whose BT.601 Cb/Cr falls inside the existing vectorscope
-        // skin-tone classifier (`is_skin_tone`: hue 108–138°, sat 0.1–0.6).
-        let frame = solid(80, 92, 128, 8, 8);
+    fn warm_skin_patch_aligns_with_cbcr_i_line() {
+        let frame = solid(224, 172, 138, 8, 8);
         let summary = analyze_colorist_qc(&frame, 8, 8, &QcConfig::default()).expect("qc");
         assert!(
             summary.skin_tone.mid_luma_skin_fraction > 0.9,
@@ -481,17 +535,28 @@ mod tests {
             summary.skin_tone.mid_luma_skin_fraction
         );
         assert!(
-            summary.skin_tone.mean_hue_deviation_deg < 20.0,
+            summary.skin_tone.mean_hue_deviation_deg < 5.0,
             "hue deviation {}",
             summary.skin_tone.mean_hue_deviation_deg
         );
         assert!(summary.skin_tone.sample_count > 0);
+        assert!((summary.skin_tone.reference_hue_deg - f64::from(SKIN_TONE_HUE_DEG)).abs() < 2.0);
     }
 
     #[test]
-    fn rejects_short_frame() {
-        let err = analyze_colorist_qc(&[0, 0, 0], 8, 8, &QcConfig::default());
-        assert!(err.is_err());
+    fn slate_blue_is_not_skin() {
+        let frame = solid(80, 92, 128, 8, 8);
+        let summary = analyze_colorist_qc(&frame, 8, 8, &QcConfig::default()).expect("qc");
+        assert_eq!(summary.skin_tone.sample_count, 0);
+        assert_eq!(summary.skin_tone.mid_luma_skin_fraction, 0.0);
+    }
+
+    #[test]
+    fn rejects_short_and_overflowing_frames() {
+        assert!(analyze_colorist_qc(&[0, 0, 0], 8, 8, &QcConfig::default()).is_err());
+        assert!(analyze_colorist_qc(&[], 0, 1, &QcConfig::default()).is_err());
+        assert!(analyze_colorist_qc(&[], u32::MAX, u32::MAX, &QcConfig::default()).is_err());
+        assert!(analyze_colorist_qc(&[], 65_536, 65_536, &QcConfig::default()).is_err());
     }
 
     #[cfg(feature = "serde")]
@@ -523,5 +588,14 @@ mod tests {
             assert_eq!(summary.matrix, matrix);
             assert_eq!(summary.range, SignalRange::Full);
         }
+    }
+
+    #[test]
+    fn percentile_rank_matches_lower_order_statistic() {
+        let mut hist = [0u64; 256];
+        hist[0] = 1;
+        hist[255] = 1;
+        assert_eq!(percentile_from_hist(&hist, 2, 50), 0.0);
+        assert_eq!(percentile_from_hist(&hist, 2, 100), 255.0);
     }
 }

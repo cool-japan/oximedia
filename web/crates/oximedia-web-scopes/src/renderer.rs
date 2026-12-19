@@ -476,7 +476,7 @@ impl ScopeRenderer {
             ),
         }
         if graticule_on {
-            graticule::vectorscope(&mut canvas, skin_tone, true);
+            graticule::vectorscope(&mut canvas, skin_tone, true, matrix, gain);
         }
         Ok(())
     }

@@ -582,37 +582,60 @@ fn perf_all_scopes_1080p() {
     );
 }
 
-fn plot_xy(cb: u8, cr: u8, sw: u32, sh: u32) -> (u32, u32) {
-    let mr = (sw.min(sh) / 2 - 10) as f32;
-    let scale = mr / 128.0;
-    let sx = (sw as f32 / 2.0 + (f32::from(cb) - 128.0) * scale) as i32 as u32;
-    let sy = (sh as f32 / 2.0 - (f32::from(cr) - 128.0) * scale) as i32 as u32;
-    (sx, sy)
+fn itu_cbcr(rgb: [u8; 3], matrix: YcbcrMatrix) -> (f32, f32) {
+    let (kr, kb) = match matrix {
+        YcbcrMatrix::Bt601 => (0.299_f32, 0.114_f32),
+        YcbcrMatrix::Bt709 => (0.2126, 0.0722),
+        YcbcrMatrix::Bt2020 => (0.2627, 0.0593),
+    };
+    let kg = 1.0 - kr - kb;
+    let (rf, gf, bf) = (f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2]));
+    let y = kr * rf + kg * gf + kb * bf;
+    (
+        128.0 + (bf - y) / (2.0 * (1.0 - kb)),
+        128.0 + (rf - y) / (2.0 * (1.0 - kr)),
+    )
 }
 
-fn assert_bar_lands(matrix: YcbcrMatrix, rgb: [u8; 3], convert: fn(u8, u8, u8) -> [u8; 3]) {
-    let (sw, sh) = (256u32, 256u32);
-    let mut r = ScopeRenderer::new(sw, sh).expect("renderer");
-    r.set_color_matrix(matrix);
-    let frame = solid(32, 32, rgb);
-    let mut out = out_buf(sw, sh);
-    r.vectorscope(&frame, 32, 32, 1.0, false, false, &mut out)
-        .expect("vectorscope");
-    let [_, cb, cr] = convert(rgb[0], rgb[1], rgb[2]);
-    let (sx, sy) = plot_xy(cb, cr, sw, sh);
-    let mut hit = false;
-    for dy in 0..5 {
-        for dx in 0..5 {
-            let x = sx.saturating_sub(2) + dx;
-            let y = sy.saturating_sub(2) + dy;
-            if x < sw && y < sh && px(&out, sw, x, y)[0] > 0 {
-                hit = true;
+fn rgb_lit_near(buf: &[u8], w: u32, h: u32, x: u32, y: u32, radius: u32) -> bool {
+    let x0 = x.saturating_sub(radius);
+    let y0 = y.saturating_sub(radius);
+    for yy in y0..=(y + radius).min(h - 1) {
+        for xx in x0..=(x + radius).min(w - 1) {
+            let p = px(buf, w, xx, yy);
+            if p[0] > 0 || p[1] > 0 || p[2] > 0 {
+                return true;
             }
         }
     }
+    false
+}
+
+fn assert_bar_lands(matrix: YcbcrMatrix, rgb: [u8; 3], gain: f32) {
+    let (sw, sh) = (256u32, 256u32);
+    let mut r = ScopeRenderer::new(sw, sh).expect("renderer");
+    r.set_color_matrix(matrix);
+    let (cb, cr) = itu_cbcr(rgb, matrix);
+    let mr = (sw.min(sh) / 2 - 10) as f32;
+    let scale = gain * mr / 128.0;
+    let sx = (sw as f32 / 2.0 + (cb - 128.0) * scale) as i32 as u32;
+    let sy = (sh as f32 / 2.0 - (cr - 128.0) * scale) as i32 as u32;
+
+    let mut overlay = out_buf(sw, sh);
+    r.vectorscope(&gray(8, 8, 128), 8, 8, gain, false, true, &mut overlay)
+        .expect("graticule");
     assert!(
-        hit,
-        "{matrix:?} RGB{rgb:?} CbCr({cb},{cr}) missed ({sx},{sy})"
+        rgb_lit_near(&overlay, sw, sh, sx, sy, 4),
+        "{matrix:?} graticule box for RGB{rgb:?} missing near ({sx},{sy})"
+    );
+
+    let frame = solid(32, 32, rgb);
+    let mut out = out_buf(sw, sh);
+    r.vectorscope(&frame, 32, 32, gain, false, true, &mut out)
+        .expect("vectorscope");
+    assert!(
+        rgb_lit_near(&out, sw, sh, sx, sy, 4),
+        "{matrix:?} RGB{rgb:?} missed independent target ({sx},{sy})"
     );
 }
 
@@ -641,10 +664,11 @@ fn smpte_75_and_100_land_in_bt709_and_bt2020_targets() {
         [0, 0, 255],
     ];
     for rgb in bars_75.into_iter().chain(bars_100) {
-        assert_bar_lands(YcbcrMatrix::Bt709, rgb, rgb_to_ycbcr_bt709);
-        assert_bar_lands(YcbcrMatrix::Bt2020, rgb, rgb_to_ycbcr_bt2020);
-        assert_bar_lands(YcbcrMatrix::Bt601, rgb, rgb_to_ycbcr_bt601);
+        assert_bar_lands(YcbcrMatrix::Bt709, rgb, 1.0);
+        assert_bar_lands(YcbcrMatrix::Bt2020, rgb, 1.0);
+        assert_bar_lands(YcbcrMatrix::Bt601, rgb, 1.0);
     }
+    assert_bar_lands(YcbcrMatrix::Bt709, [255, 0, 0], 0.75);
 }
 
 #[test]
@@ -674,12 +698,16 @@ fn conversion_kernels_match_documented_primaries() {
 fn qc_summary_detects_crushed_clipped_and_gray() {
     let mut r = ScopeRenderer::new(64, 64).expect("renderer");
     let black = solid(8, 8, [0, 0, 0]);
-    let q = r.compute_qc(&black, 8, 8, true).expect("qc");
+    let q = r.compute_qc(&black, 8, 8, false).expect("qc");
     assert!((q.crushed_blacks_pct - 100.0).abs() < 1e-3);
 
     let white = solid(8, 8, [255, 255, 255]);
-    let q = r.compute_qc(&white, 8, 8, true).expect("qc");
+    let q = r.compute_qc(&white, 8, 8, false).expect("qc");
     assert!((q.clipped_highlights_pct - 100.0).abs() < 1e-3);
+
+    let legal_white = r.compute_qc(&white, 8, 8, true).expect("qc");
+    assert_eq!(legal_white.clipped_highlights_pct, 0.0);
+    assert_eq!(legal_white.code_range_excursion_pct, 0.0);
 
     r.set_color_matrix(YcbcrMatrix::Bt709);
     let gray = solid(8, 8, [128, 128, 128]);

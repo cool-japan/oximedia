@@ -345,7 +345,7 @@ pub fn generate_ycbcr_waveform(
     height: u32,
     config: &ScopeConfig,
 ) -> OxiResult<ScopeData> {
-    let expected_size = (width * height * 3) as usize;
+    let expected_size = crate::checked_rgb24_len(width, height)?;
     if frame.len() < expected_size {
         return Err(oximedia_core::OxiError::InvalidData(format!(
             "Frame data too small: expected {expected_size}, got {}",
@@ -362,8 +362,7 @@ pub fn generate_ycbcr_waveform(
     // Pre-convert entire frame to YCbCr using the selected matrix (BT.601 by
     // default). This replaces the per-pixel conversion in the hot loop with a
     // single batch conversion, enabling AVX2/NEON throughput on supported CPUs.
-    let ycbcr_frame =
-        convert_batch_matrix(&frame[..(width * height * 3) as usize], config.color_matrix);
+    let ycbcr_frame = convert_batch_matrix(&frame[..expected_size], config.color_matrix);
 
     // Three accumulators for Y, Cb, Cr
     let mut accumulators = [

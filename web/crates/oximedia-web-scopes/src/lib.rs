@@ -672,11 +672,46 @@ impl ScopeQcSummary {
         self.inner.chroma_max
     }
 
-    /// Legal / gamut excursion percentage.
+    /// Code-range excursion percentage (not a CIE gamut measurement).
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn excursion_pct(&self) -> f32 {
-        self.inner.excursion_pct
+        self.inner.code_range_excursion_pct
+    }
+
+    /// Code-range excursion percentage (not a CIE gamut measurement).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn code_range_excursion_pct(&self) -> f32 {
+        self.inner.code_range_excursion_pct
+    }
+
+    /// Shadow sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn shadow_count(&self) -> u32 {
+        self.inner.shadow_count
+    }
+
+    /// Midtone sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn midtone_count(&self) -> u32 {
+        self.inner.midtone_count
+    }
+
+    /// Highlight sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn highlight_count(&self) -> u32 {
+        self.inner.highlight_count
+    }
+
+    /// Mid-luma skin sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn skin_sample_count(&self) -> u32 {
+        self.inner.skin_sample_count
     }
 
     /// Mid-luma skin-hue fraction.
@@ -686,7 +721,7 @@ impl ScopeQcSummary {
         self.inner.skin_fraction
     }
 
-    /// Mean skin-hue deviation from the 123° I-line.
+    /// Mean skin-hue deviation from the Cb/Cr I-line (~132.5° for BT.601).
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn skin_hue_deviation(&self) -> f32 {

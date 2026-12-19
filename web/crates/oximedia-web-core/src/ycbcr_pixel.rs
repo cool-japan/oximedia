@@ -91,6 +91,16 @@ impl YcbcrMatrix {
             _ => None,
         }
     }
+
+    /// Wasm-boundary selector for this matrix.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Bt601 => 0,
+            Self::Bt709 => 1,
+            Self::Bt2020 => 2,
+        }
+    }
 }
 
 /// Converts one RGB pixel with the selected matrix.
@@ -204,6 +214,47 @@ mod tests {
         for matrix in [YcbcrMatrix::Bt601, YcbcrMatrix::Bt709, YcbcrMatrix::Bt2020] {
             assert_eq!(rgb_to_ycbcr(matrix, 128, 128, 128), [128, 128, 128]);
             assert_eq!(rgb_to_ycbcr(matrix, 255, 255, 255), [255, 128, 128]);
+            for v in 0..=255u8 {
+                assert_eq!(rgb_to_ycbcr(matrix, v, v, v), [v, 128, 128]);
+            }
+        }
+    }
+
+    #[test]
+    fn native_web_parity_golden_corpus() {
+        let samples: &[([u8; 3], [[u8; 3]; 3])] = &[
+            ([255, 0, 0], [[76, 85, 255], [54, 99, 255], [67, 92, 255]]),
+            ([0, 255, 0], [[150, 44, 21], [182, 30, 12], [173, 36, 11]]),
+            (
+                [0, 0, 255],
+                [[29, 255, 107], [18, 255, 116], [15, 255, 118]],
+            ),
+            (
+                [191, 191, 0],
+                [[169, 33, 144], [177, 33, 137], [180, 33, 136]],
+            ),
+            (
+                [224, 172, 138],
+                [[184, 102, 157], [181, 105, 156], [184, 104, 155]],
+            ),
+            (
+                [16, 16, 16],
+                [[16, 128, 128], [16, 128, 128], [16, 128, 128]],
+            ),
+            (
+                [235, 235, 235],
+                [[235, 128, 128], [235, 128, 128], [235, 128, 128]],
+            ),
+        ];
+        let matrices = [YcbcrMatrix::Bt601, YcbcrMatrix::Bt709, YcbcrMatrix::Bt2020];
+        for (rgb, expected) in samples {
+            for (i, matrix) in matrices.iter().enumerate() {
+                assert_eq!(
+                    rgb_to_ycbcr(*matrix, rgb[0], rgb[1], rgb[2]),
+                    expected[i],
+                    "{matrix:?} {rgb:?}"
+                );
+            }
         }
     }
 }

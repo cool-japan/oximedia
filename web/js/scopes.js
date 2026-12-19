@@ -138,11 +138,16 @@ export class Scopes {
    * @returns {Promise<Scopes>}
    */
   static async create({ width = 512, height = 256, graticule = true, matrix = 'bt601' } = {}) {
+    const selector = resolveMode(COLOR_MATRICES, matrix, 'colour matrix');
     await ensureInit();
     const inner = new WasmScopes(width, height, graticule);
-    const scopes = new Scopes(inner, width, height, graticule);
-    scopes.setColorMatrix(matrix);
-    return scopes;
+    try {
+      inner.set_color_matrix(selector);
+      return new Scopes(inner, width, height, graticule);
+    } catch (error) {
+      inner.free();
+      throw error;
+    }
   }
 
   /**
@@ -355,9 +360,14 @@ export class Scopes {
         chromaMean: q.chroma_mean,
         chromaP95: q.chroma_p95,
         chromaMax: q.chroma_max,
-        excursionPct: q.excursion_pct,
+        excursionPct: q.code_range_excursion_pct,
+        codeRangeExcursionPct: q.code_range_excursion_pct,
+        shadowCount: q.shadow_count,
+        midtoneCount: q.midtone_count,
+        highlightCount: q.highlight_count,
         skinFraction: q.skin_fraction,
         skinHueDeviation: q.skin_hue_deviation,
+        skinSampleCount: q.skin_sample_count,
       };
     } finally {
       q.free();

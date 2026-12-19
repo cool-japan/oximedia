@@ -254,6 +254,21 @@ pub struct ScopeResolution {
     pub height: u32,
 }
 
+/// Checked RGB24 byte length for `width * height * 3`.
+///
+/// Returns an error if either dimension is zero or the product overflows `usize`.
+pub fn checked_rgb24_len(width: u32, height: u32) -> OxiResult<usize> {
+    if width == 0 || height == 0 {
+        return Err(oximedia_core::OxiError::InvalidData(
+            "Frame dimensions must be non-zero".into(),
+        ));
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| oximedia_core::OxiError::InvalidData("RGB24 frame size overflow".into()))
+}
+
 /// Color space for gamut warnings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GamutColorspace {
@@ -713,6 +728,21 @@ impl VideoScopes {
         }
 
         Ok(())
+    }
+
+    /// Returns `self` with the RGB→YCbCr matrix replaced.
+    ///
+    /// Prefer this over mutating a fully constructed [`ScopeConfig`] literal
+    /// when only the matrix needs to change.
+    #[must_use]
+    pub fn with_color_matrix(mut self, matrix: ColorMatrix) -> Self {
+        self.config.color_matrix = matrix;
+        self
+    }
+
+    /// Sets the RGB→YCbCr matrix used by vectorscope and YCbCr scopes.
+    pub fn set_color_matrix(&mut self, matrix: ColorMatrix) {
+        self.config.color_matrix = matrix;
     }
 
     /// Updates the configuration.

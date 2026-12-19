@@ -929,6 +929,76 @@ mod tests {
             assert_eq!(rgb_to_ycbcr_matrix(0, 0, 0, matrix), [0, 128, 128]);
             assert_eq!(rgb_to_ycbcr_matrix(255, 255, 255, matrix), [255, 128, 128]);
             assert_eq!(rgb_to_ycbcr_matrix(128, 128, 128, matrix), [128, 128, 128]);
+            for v in 0..=255u8 {
+                assert_eq!(rgb_to_ycbcr_matrix(v, v, v, matrix), [v, 128, 128]);
+            }
+        }
+    }
+
+    /// Shared golden corpus used by both native scopes and web-core tests.
+    #[test]
+    fn test_native_web_parity_golden_corpus() {
+        // Independently listed RGB samples; expected values are the Q15 kernels
+        // shared with `oximedia-web-core`.
+        let samples: &[([u8; 3], [[u8; 3]; 3])] = &[
+            ([255, 0, 0], [[76, 85, 255], [54, 99, 255], [67, 92, 255]]),
+            ([0, 255, 0], [[150, 44, 21], [182, 30, 12], [173, 36, 11]]),
+            (
+                [0, 0, 255],
+                [[29, 255, 107], [18, 255, 116], [15, 255, 118]],
+            ),
+            (
+                [191, 191, 0],
+                [[169, 33, 144], [177, 33, 137], [180, 33, 136]],
+            ),
+            (
+                [224, 172, 138],
+                [[184, 102, 157], [181, 105, 156], [184, 104, 155]],
+            ),
+            (
+                [16, 16, 16],
+                [[16, 128, 128], [16, 128, 128], [16, 128, 128]],
+            ),
+            (
+                [235, 235, 235],
+                [[235, 128, 128], [235, 128, 128], [235, 128, 128]],
+            ),
+        ];
+        let matrices = [
+            crate::ColorMatrix::Bt601,
+            crate::ColorMatrix::Bt709,
+            crate::ColorMatrix::Bt2020,
+        ];
+        for (rgb, expected) in samples {
+            for (i, matrix) in matrices.iter().enumerate() {
+                assert_eq!(
+                    rgb_to_ycbcr_matrix(rgb[0], rgb[1], rgb[2], *matrix),
+                    expected[i],
+                    "{matrix:?} {rgb:?}"
+                );
+            }
+        }
+
+        // Deterministic sweep against an independent float ITU reference.
+        for matrix in matrices {
+            let (kr, kb) = match matrix {
+                crate::ColorMatrix::Bt601 => (0.299_f64, 0.114_f64),
+                crate::ColorMatrix::Bt709 => (0.2126, 0.0722),
+                crate::ColorMatrix::Bt2020 => (0.2627, 0.0593),
+            };
+            let kg = 1.0 - kr - kb;
+            for n in 0..512u32 {
+                let r = ((n * 37) % 256) as u8;
+                let g = ((n * 67) % 256) as u8;
+                let b = ((n * 97) % 256) as u8;
+                let [y, cb, cr] = rgb_to_ycbcr_matrix(r, g, b, matrix);
+                let yf = kr * f64::from(r) + kg * f64::from(g) + kb * f64::from(b);
+                let cbf = 128.0 + (f64::from(b) - yf) / (2.0 * (1.0 - kb));
+                let crf = 128.0 + (f64::from(r) - yf) / (2.0 * (1.0 - kr));
+                assert!((f64::from(y) - yf).abs() <= 1.0, "{matrix:?} Y");
+                assert!((f64::from(cb) - cbf).abs() <= 1.5, "{matrix:?} Cb");
+                assert!((f64::from(cr) - crf).abs() <= 1.5, "{matrix:?} Cr");
+            }
         }
     }
 }
