@@ -368,6 +368,7 @@ async fn run_waveform(
         vectorscope_gain: 1.0,
         highlight_gamut: false,
         gamut_colorspace: oximedia_scopes::GamutColorspace::Rec709,
+        color_matrix: oximedia_scopes::ColorMatrix::Bt601,
         resolution: None,
     };
 
@@ -420,6 +421,7 @@ async fn run_vectorscope(
         vectorscope_gain: gain as f32,
         highlight_gamut: false,
         gamut_colorspace: oximedia_scopes::GamutColorspace::Rec709,
+        color_matrix: oximedia_scopes::ColorMatrix::Bt601,
         resolution: None,
     };
 
@@ -473,6 +475,7 @@ async fn run_histogram(
         vectorscope_gain: 1.0,
         highlight_gamut: false,
         gamut_colorspace: oximedia_scopes::GamutColorspace::Rec709,
+        color_matrix: oximedia_scopes::ColorMatrix::Bt601,
         resolution: None,
     };
 
@@ -520,6 +523,7 @@ async fn run_parade(
         vectorscope_gain: 1.0,
         highlight_gamut: false,
         gamut_colorspace: oximedia_scopes::GamutColorspace::Rec709,
+        color_matrix: oximedia_scopes::ColorMatrix::Bt601,
         resolution: None,
     };
 
@@ -665,6 +669,7 @@ async fn run_analyze(
         vectorscope_gain: 1.0,
         highlight_gamut: false,
         gamut_colorspace: oximedia_scopes::GamutColorspace::Rec709,
+        color_matrix: oximedia_scopes::ColorMatrix::Bt601,
         resolution: None,
     };
 

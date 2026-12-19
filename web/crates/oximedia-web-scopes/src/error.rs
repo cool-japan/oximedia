@@ -28,6 +28,8 @@ pub enum ScopeError {
     InvalidMode(u32),
     /// A `u32` preset selector at the wasm boundary did not name a known preset.
     InvalidPreset(u32),
+    /// A `u32` matrix selector at the wasm boundary did not name BT.601/709/2020.
+    InvalidMatrix(u32),
     /// The configured scope canvas is too small to host the requested layout
     /// (e.g. an RGB parade in fewer than three columns).
     ScopeTooSmall,
@@ -43,6 +45,7 @@ impl fmt::Display for ScopeError {
             ),
             Self::InvalidMode(m) => write!(f, "unknown scope mode selector {m}"),
             Self::InvalidPreset(p) => write!(f, "unknown false-colour preset selector {p}"),
+            Self::InvalidMatrix(m) => write!(f, "unknown colour matrix selector {m}"),
             Self::ScopeTooSmall => {
                 write!(f, "scope canvas is too small for the requested layout")
             }

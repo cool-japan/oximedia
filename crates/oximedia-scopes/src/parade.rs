@@ -10,7 +10,7 @@
 //! Unlike waveforms (which show horizontal distribution), parades show
 //! vertical intensity distribution for each channel independently.
 
-use crate::render::{rgb_to_ycbcr, Canvas};
+use crate::render::Canvas;
 use crate::{ScopeConfig, ScopeData, ScopeType};
 use oximedia_core::OxiResult;
 use rayon::prelude::*;
@@ -216,7 +216,8 @@ pub fn generate_ycbcr_parade(
             let g = frame[pixel_idx + 1];
             let b = frame[pixel_idx + 2];
 
-            let (luma, cb, cr) = rgb_to_ycbcr(r, g, b);
+            let (luma, cb, cr) =
+                crate::simd_convert::rgb_to_ycbcr_matrix_tuple(r, g, b, config.color_matrix);
             let ycbcr = [luma, cb, cr];
 
             let scope_x = ((u64::from(x) * u64::from(section_width)) / u64::from(width)) as usize;

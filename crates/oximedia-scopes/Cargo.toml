@@ -15,9 +15,16 @@ readme = "README.md"
 [lints]
 workspace = true
 
+[features]
+default = []
+## Enable `serde::{Serialize, Deserialize}` on QC / matrix types.
+serde = ["dep:serde"]
+
 [dependencies]
 oximedia-core.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
+serde = { workspace = true, optional = true, features = ["derive"] }
 
 [dev-dependencies]
+serde_json = { workspace = true }

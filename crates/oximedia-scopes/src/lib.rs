@@ -56,6 +56,7 @@ pub mod cie_chromaticity;
 pub mod cie_xy_diagram;
 pub mod clipping_detector;
 pub mod color_checker_scope;
+pub mod color_matrix;
 pub mod color_temperature;
 pub mod compliance;
 pub mod exposure_histogram;
@@ -82,6 +83,7 @@ pub mod parade;
 pub mod parade_parallel;
 pub mod peaking;
 pub mod preview_downsample;
+pub mod qc_summary;
 pub mod render;
 pub mod rgb_balance;
 pub mod rgb_parade;
@@ -103,6 +105,12 @@ pub mod waveform_analyzer;
 pub mod zebra;
 
 use oximedia_core::OxiResult;
+
+pub use color_matrix::{ColorMatrix, SignalRange};
+pub use qc_summary::{
+    analyze_colorist_qc, ChromaSummary, ColoristQcSummary, LumaDistribution, QcConfig,
+    RgbZoneBalance, SkinToneSummary,
+};
 
 /// Type of video scope to generate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +228,11 @@ pub struct ScopeConfig {
     /// Color space for gamut warnings (709, 2020, P3).
     pub gamut_colorspace: GamutColorspace,
 
+    /// RGB→YCbCr conversion matrix for vectorscope and YCbCr scopes.
+    ///
+    /// Defaults to [`ColorMatrix::Bt601`] so existing renders stay unchanged.
+    pub color_matrix: ColorMatrix,
+
     /// Optional independent scope output resolution.
     ///
     /// When set, the scope display is rendered at this resolution instead of
@@ -268,6 +281,7 @@ impl Default for ScopeConfig {
             vectorscope_gain: 1.0,
             highlight_gamut: false,
             gamut_colorspace: GamutColorspace::Rec709,
+            color_matrix: ColorMatrix::Bt601,
             resolution: None,
         }
     }
@@ -362,6 +376,28 @@ impl VideoScopes {
             cached_height: 0,
             channel_bins: [[0u32; 256]; 3],
         }
+    }
+
+    /// Analyses a video frame and returns a machine-readable colorist QC summary.
+    ///
+    /// Uses [`ScopeConfig::color_matrix`] and legal-range thresholds. Callers
+    /// that need full-range thresholds should use [`analyze_colorist_qc`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frame is too small or dimensions are zero.
+    pub fn analyze_qc(
+        &self,
+        frame: &[u8],
+        width: u32,
+        height: u32,
+    ) -> OxiResult<ColoristQcSummary> {
+        analyze_colorist_qc(
+            frame,
+            width,
+            height,
+            &QcConfig::from_scope_config(&self.config),
+        )
     }
 
     /// Analyzes a video frame and generates the specified scope.
@@ -718,6 +754,7 @@ mod tests {
         assert_eq!(config.height, 512);
         assert!(config.show_graticule);
         assert!(config.show_labels);
+        assert_eq!(config.color_matrix, ColorMatrix::Bt601);
     }
 
     #[test]

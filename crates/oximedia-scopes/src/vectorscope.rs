@@ -12,8 +12,8 @@
 //! The vectorscope uses Cb (U) and Cr (V) components as X and Y axes.
 
 use crate::render::{rgb_to_ycbcr, Canvas};
-use crate::simd_convert::convert_batch_bt601_simd;
-use crate::{GamutColorspace, ScopeConfig, ScopeData, ScopeType, VectorscopeMode};
+use crate::simd_convert::{convert_batch_matrix, rgb_to_ycbcr_matrix_tuple};
+use crate::{ColorMatrix, GamutColorspace, ScopeConfig, ScopeData, ScopeType, VectorscopeMode};
 use oximedia_core::OxiResult;
 use std::f32::consts::PI;
 
@@ -66,8 +66,9 @@ pub fn generate_vectorscope(
     // Apply gain (zoom)
     let gain = config.vectorscope_gain;
 
-    // Pre-convert entire frame using BT.601 SIMD dispatch.
-    let ycbcr_frame = convert_batch_bt601_simd(&frame[..(width * height * 3) as usize]);
+    // Pre-convert entire frame using the selected matrix (BT.601 by default).
+    let ycbcr_frame =
+        convert_batch_matrix(&frame[..(width * height * 3) as usize], config.color_matrix);
 
     // Process pre-converted pixels
     let mut px_idx = 0usize;
@@ -527,7 +528,7 @@ pub fn generate_vectorscope_extended(
             let g = frame[pixel_idx + 1];
             let b = frame[pixel_idx + 2];
 
-            let (_luma, cb, cr) = rgb_to_ycbcr(r, g, b);
+            let (_luma, cb, cr) = rgb_to_ycbcr_matrix_tuple(r, g, b, config.color_matrix);
             let cb_centered = f32::from(cb) - 128.0;
             let cr_centered = f32::from(cr) - 128.0;
 
@@ -642,6 +643,9 @@ fn draw_iq_axis_labels(canvas: &mut Canvas) {
 /// SMPTE color bar target positions.
 ///
 /// Returns (Cb, Cr) coordinates for 75% color bars.
+///
+/// These historical constants match the original BT.601 vectorscope overlay.
+/// Use [`smpte_color_bars_75_for`] for matrix-accurate targets.
 #[must_use]
 pub fn smpte_color_bars_75() -> Vec<(u8, u8)> {
     vec![
@@ -658,6 +662,9 @@ pub fn smpte_color_bars_75() -> Vec<(u8, u8)> {
 /// SMPTE color bar target positions.
 ///
 /// Returns (Cb, Cr) coordinates for 100% color bars.
+///
+/// These historical constants match the original BT.601 vectorscope overlay.
+/// Use [`smpte_color_bars_100_for`] for matrix-accurate targets.
 #[must_use]
 pub fn smpte_color_bars_100() -> Vec<(u8, u8)> {
     vec![
@@ -669,6 +676,30 @@ pub fn smpte_color_bars_100() -> Vec<(u8, u8)> {
         (202, 74),  // Red
         (240, 34),  // Blue
     ]
+}
+
+/// Matrix-accurate SMPTE 75% colour-bar `(Cb, Cr)` targets.
+#[must_use]
+pub fn smpte_color_bars_75_for(matrix: ColorMatrix) -> Vec<(u8, u8)> {
+    ColorMatrix::smpte_75_rgb()
+        .into_iter()
+        .map(|(r, g, b)| {
+            let [_, cb, cr] = crate::simd_convert::rgb_to_ycbcr_matrix(r, g, b, matrix);
+            (cb, cr)
+        })
+        .collect()
+}
+
+/// Matrix-accurate SMPTE 100% colour-bar `(Cb, Cr)` targets.
+#[must_use]
+pub fn smpte_color_bars_100_for(matrix: ColorMatrix) -> Vec<(u8, u8)> {
+    ColorMatrix::smpte_100_rgb()
+        .into_iter()
+        .map(|(r, g, b)| {
+            let [_, cb, cr] = crate::simd_convert::rgb_to_ycbcr_matrix(r, g, b, matrix);
+            (cb, cr)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1255,5 +1286,104 @@ mod tests {
 
         let bars_100 = smpte_color_bars_100();
         assert_eq!(bars_100.len(), 7, "100% bars: 7 entries expected");
+    }
+
+    fn scope_xy(cb: u8, cr: u8, scope: u32, gain: f32) -> (i32, i32) {
+        let center = (scope / 2) as f32;
+        let max_radius = (scope / 2 - 10) as f32;
+        let x = center + ((f32::from(cb) - 128.0) * gain * max_radius) / 128.0;
+        let y = center - ((f32::from(cr) - 128.0) * gain * max_radius) / 128.0;
+        (x as i32, y as i32)
+    }
+
+    fn lit_near(scope: &ScopeData, x: i32, y: i32, radius: i32) -> bool {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let px = x + dx;
+                let py = y + dy;
+                if px < 0 || py < 0 || px >= scope.width as i32 || py >= scope.height as i32 {
+                    continue;
+                }
+                let idx = ((py as u32 * scope.width + px as u32) * 4) as usize;
+                if scope.data[idx] > 0 || scope.data[idx + 3] > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn assert_smpte_bars_land_in_targets(matrix: ColorMatrix, amplitude_100: bool) {
+        let bars = if amplitude_100 {
+            ColorMatrix::smpte_100_rgb()
+        } else {
+            ColorMatrix::smpte_75_rgb()
+        };
+        let targets = if amplitude_100 {
+            smpte_color_bars_100_for(matrix)
+        } else {
+            smpte_color_bars_75_for(matrix)
+        };
+        assert_eq!(targets.len(), 7);
+
+        let config = ScopeConfig {
+            width: 256,
+            height: 256,
+            show_graticule: false,
+            show_labels: false,
+            vectorscope_mode: VectorscopeMode::Rectangular,
+            vectorscope_gain: 1.0,
+            color_matrix: matrix,
+            ..ScopeConfig::default()
+        };
+
+        for (i, &(r, g, b)) in bars.iter().enumerate() {
+            let frame = create_uniform_frame(16, 16, r, g, b);
+            let scope = generate_vectorscope(&frame, 16, 16, &config).expect("vectorscope");
+            let (cb, cr) = targets[i];
+            let (sx, sy) = scope_xy(cb, cr, 256, 1.0);
+            assert!(
+                lit_near(&scope, sx, sy, 3),
+                "{matrix:?} bar {i} RGB({r},{g},{b}) CbCr({cb},{cr}) missed target ({sx},{sy})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_smpte_75_lands_in_bt709_targets() {
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt709, false);
+    }
+
+    #[test]
+    fn test_smpte_100_lands_in_bt709_targets() {
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt709, true);
+    }
+
+    #[test]
+    fn test_smpte_75_lands_in_bt2020_targets() {
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt2020, false);
+    }
+
+    #[test]
+    fn test_smpte_100_lands_in_bt2020_targets() {
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt2020, true);
+    }
+
+    #[test]
+    fn test_smpte_75_lands_in_bt601_targets() {
+        assert_smpte_bars_land_in_targets(ColorMatrix::Bt601, false);
+    }
+
+    #[test]
+    fn test_matrix_accurate_smpte_targets_have_seven_entries() {
+        for matrix in [ColorMatrix::Bt601, ColorMatrix::Bt709, ColorMatrix::Bt2020] {
+            assert_eq!(smpte_color_bars_75_for(matrix).len(), 7);
+            assert_eq!(smpte_color_bars_100_for(matrix).len(), 7);
+        }
+        // BT.709 and BT.2020 loci differ from the historical BT.601 constants.
+        assert_ne!(
+            smpte_color_bars_75_for(ColorMatrix::Bt709),
+            smpte_color_bars_75_for(ColorMatrix::Bt601)
+        );
     }
 }

@@ -62,10 +62,10 @@ pub use normalize::{
     u8_to_f32_into,
 };
 pub use scratch::Scratch;
-pub use ycbcr_pixel::{rgb_to_ycbcr_bt2020, rgb_to_ycbcr_bt601, rgb_to_ycbcr_bt709};
-pub use yuv::{
-    i420_to_rgba8_into, nv12_to_rgba8_into, rgba8_to_i420_into, rgba8_to_luma_into,
+pub use ycbcr_pixel::{
+    rgb_to_ycbcr, rgb_to_ycbcr_bt2020, rgb_to_ycbcr_bt601, rgb_to_ycbcr_bt709, YcbcrMatrix,
 };
+pub use yuv::{i420_to_rgba8_into, nv12_to_rgba8_into, rgba8_to_i420_into, rgba8_to_luma_into};
 
 /// Returns the crate version as declared in `Cargo.toml`.
 ///

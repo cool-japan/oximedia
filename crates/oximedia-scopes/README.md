@@ -58,7 +58,9 @@ let image = scopes.render(&waveform)?;
 ## API Overview
 
 - `VideoScopes` — Main scope analyzer and renderer
-- `ScopeConfig` — Display size, graticule, labels, anti-aliasing, gamut colorspace
+- `ScopeConfig` — Display size, graticule, labels, anti-aliasing, gamut colorspace, `color_matrix` (BT.601 default)
+- `ColorMatrix` — BT.601 / BT.709 / BT.2020 conversion selection
+- `analyze_colorist_qc` / `ColoristQcSummary` — Machine-readable colorist QC telemetry
 - `ScopeType` — WaveformLuma, WaveformRgbParade, WaveformRgbOverlay, WaveformYcbcr, Vectorscope, HistogramRgb, HistogramLuma, ParadeRgb, ParadeYcbcr, FalseColor, CieDiagram, FocusAssist, HdrWaveform
 - `ScopeData` — Rendered scope pixel data (RGBA)
 - `WaveformMode` / `VectorscopeMode` / `HistogramMode` — Display mode variants

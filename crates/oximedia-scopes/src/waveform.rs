@@ -14,7 +14,7 @@
 //! - **YCbCr**: Y, Cb, Cr displayed side-by-side
 
 use crate::render::{rgb_to_ycbcr, Canvas};
-use crate::simd_convert::convert_batch_bt601_simd;
+use crate::simd_convert::convert_batch_matrix;
 use crate::{ScopeConfig, ScopeData, ScopeType};
 use oximedia_core::OxiResult;
 use rayon::prelude::*;
@@ -359,10 +359,11 @@ pub fn generate_ycbcr_waveform(
 
     let mut canvas = Canvas::new(scope_width, scope_height);
 
-    // Pre-convert entire frame to BT.601 YCbCr using SIMD dispatch.
-    // This replaces the per-pixel `rgb_to_ycbcr` call in the hot loop with a
+    // Pre-convert entire frame to YCbCr using the selected matrix (BT.601 by
+    // default). This replaces the per-pixel conversion in the hot loop with a
     // single batch conversion, enabling AVX2/NEON throughput on supported CPUs.
-    let ycbcr_frame = convert_batch_bt601_simd(&frame[..(width * height * 3) as usize]);
+    let ycbcr_frame =
+        convert_batch_matrix(&frame[..(width * height * 3) as usize], config.color_matrix);
 
     // Three accumulators for Y, Cb, Cr
     let mut accumulators = [
