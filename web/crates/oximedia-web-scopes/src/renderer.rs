@@ -21,7 +21,8 @@ use crate::histogram;
 use crate::vectorscope;
 use crate::waveform;
 use oximedia_web_core::{
-    rgb_to_ycbcr_bt601, rgb_to_ycbcr_bt709, validate_rgba8, FrameDims,
+    rgb_to_ycbcr_bt2020, rgb_to_ycbcr_bt601, rgb_to_ycbcr_bt709, validate_rgba8, FrameDims,
+    YcbcrMatrix,
 };
 
 // The scope kernels take their RGB -> YCbCr conversion as a generic `Fn`
@@ -134,6 +135,8 @@ pub struct ScopeRenderer {
     /// Reused scope-column → source-column table for the false-colour
     /// nearest resample; fixed at `scope_w` entries.
     fx_map: Vec<u32>,
+    /// RGB→YCbCr matrix for vectorscope / YCbCr parade / QC. Default BT.601.
+    matrix: YcbcrMatrix,
 }
 
 impl ScopeRenderer {
@@ -163,7 +166,20 @@ impl ScopeRenderer {
             hist_luma: [0; 256],
             row_buf: Vec::new(),
             fx_map: vec![0; scope_w as usize],
+            matrix: YcbcrMatrix::Bt601,
         })
+    }
+
+    /// Selected chroma / QC conversion matrix.
+    #[must_use]
+    pub fn color_matrix(&self) -> YcbcrMatrix {
+        self.matrix
+    }
+
+    /// Selects the RGB→YCbCr matrix used by the vectorscope, YCbCr parade,
+    /// and QC summary. Default [`YcbcrMatrix::Bt601`].
+    pub fn set_color_matrix(&mut self, matrix: YcbcrMatrix) {
+        self.matrix = matrix;
     }
 
     /// Configured scope width.
@@ -343,6 +359,7 @@ impl ScopeRenderer {
                 }
                 self.fill_col_map(fw, section_w);
                 let n = fw as usize;
+                let matrix = self.matrix;
                 let Self {
                     acc0,
                     acc1,
@@ -353,20 +370,50 @@ impl ScopeRenderer {
                     ..
                 } = self;
                 let mut canvas = CanvasMut::new(out, w, h).ok_or(ScopeError::ScopeTooSmall)?;
-                waveform::ycbcr_parade(
-                    &mut canvas,
-                    acc0,
-                    acc1,
-                    acc2,
-                    &col_map[..n],
-                    row_lut,
-                    frame,
-                    fw,
-                    fh,
-                    section_w,
-                    rgb_to_ycbcr_bt601,
-                    row_buf,
-                );
+                match matrix {
+                    YcbcrMatrix::Bt601 => waveform::ycbcr_parade(
+                        &mut canvas,
+                        acc0,
+                        acc1,
+                        acc2,
+                        &col_map[..n],
+                        row_lut,
+                        frame,
+                        fw,
+                        fh,
+                        section_w,
+                        rgb_to_ycbcr_bt601,
+                        row_buf,
+                    ),
+                    YcbcrMatrix::Bt709 => waveform::ycbcr_parade(
+                        &mut canvas,
+                        acc0,
+                        acc1,
+                        acc2,
+                        &col_map[..n],
+                        row_lut,
+                        frame,
+                        fw,
+                        fh,
+                        section_w,
+                        rgb_to_ycbcr_bt709,
+                        row_buf,
+                    ),
+                    YcbcrMatrix::Bt2020 => waveform::ycbcr_parade(
+                        &mut canvas,
+                        acc0,
+                        acc1,
+                        acc2,
+                        &col_map[..n],
+                        row_lut,
+                        frame,
+                        fw,
+                        fh,
+                        section_w,
+                        rgb_to_ycbcr_bt2020,
+                        row_buf,
+                    ),
+                }
                 if graticule_on {
                     graticule::parade(&mut canvas, 3, &["Y", "CB", "CR"], true);
                 }
@@ -393,20 +440,43 @@ impl ScopeRenderer {
         self.check(frame, fw, fh, out)?;
         self.fill_row_buf(fw);
         let (w, h) = (self.width(), self.height());
+        let matrix = self.matrix;
         let Self { acc0, row_buf, .. } = self;
         let mut canvas = CanvasMut::new(out, w, h).ok_or(ScopeError::ScopeTooSmall)?;
-        vectorscope::render(
-            &mut canvas,
-            acc0,
-            frame,
-            fw,
-            fh,
-            gain,
-            rgb_to_ycbcr_bt601,
-            row_buf,
-        );
+        match matrix {
+            YcbcrMatrix::Bt601 => vectorscope::render(
+                &mut canvas,
+                acc0,
+                frame,
+                fw,
+                fh,
+                gain,
+                rgb_to_ycbcr_bt601,
+                row_buf,
+            ),
+            YcbcrMatrix::Bt709 => vectorscope::render(
+                &mut canvas,
+                acc0,
+                frame,
+                fw,
+                fh,
+                gain,
+                rgb_to_ycbcr_bt709,
+                row_buf,
+            ),
+            YcbcrMatrix::Bt2020 => vectorscope::render(
+                &mut canvas,
+                acc0,
+                frame,
+                fw,
+                fh,
+                gain,
+                rgb_to_ycbcr_bt2020,
+                row_buf,
+            ),
+        }
         if graticule_on {
-            graticule::vectorscope(&mut canvas, skin_tone, true);
+            graticule::vectorscope(&mut canvas, skin_tone, true, matrix, gain);
         }
         Ok(())
     }
@@ -475,7 +545,15 @@ impl ScopeRenderer {
         let (w, h) = (self.width(), self.height());
         let Self { fx_map, .. } = self;
         let mut canvas = CanvasMut::new(out, w, h).ok_or(ScopeError::ScopeTooSmall)?;
-        false_color::render(&mut canvas, frame, fw, fh, preset, rgb_to_ycbcr_bt709, fx_map);
+        false_color::render(
+            &mut canvas,
+            frame,
+            fw,
+            fh,
+            preset,
+            rgb_to_ycbcr_bt709,
+            fx_map,
+        );
         Ok(())
     }
 
@@ -518,5 +596,20 @@ impl ScopeRenderer {
             black_clip_percent: black as f32 / count * 100.0,
             white_clip_percent: white as f32 / count * 100.0,
         })
+    }
+
+    /// Computes a lightweight colorist QC summary using the selected matrix.
+    ///
+    /// # Errors
+    /// [`ScopeError::Core`] for zero dimensions or a wrong-length frame.
+    pub fn compute_qc(
+        &self,
+        frame: &[u8],
+        fw: u32,
+        fh: u32,
+        legal_range: bool,
+    ) -> Result<crate::qc_summary::QcSummary> {
+        crate::qc_summary::analyze(frame, fw, fh, self.matrix, legal_range)
+            .map_err(ScopeError::from)
     }
 }

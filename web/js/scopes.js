@@ -64,6 +64,9 @@ const HISTOGRAM_MODES = { luma: 0, rgb: 1 };
 /** False-colour preset string → wasm selector. @type {Record<string, number>} */
 const FALSE_COLOR_PRESETS = { spectrum: 0, arri: 1 };
 
+/** Colour-matrix string → wasm selector. @type {Record<string, number>} */
+const COLOR_MATRICES = { bt601: 0, bt709: 1, bt2020: 2 };
+
 /**
  * Looks up a mode in a table, throwing a helpful error for typos.
  * @param {Record<string, number>} table
@@ -134,10 +137,26 @@ export class Scopes {
    *   the vectorscope / histogram (waveform's `ire` option overrides per call).
    * @returns {Promise<Scopes>}
    */
-  static async create({ width = 512, height = 256, graticule = true } = {}) {
+  static async create({ width = 512, height = 256, graticule = true, matrix = 'bt601' } = {}) {
+    const selector = resolveMode(COLOR_MATRICES, matrix, 'colour matrix');
     await ensureInit();
     const inner = new WasmScopes(width, height, graticule);
-    return new Scopes(inner, width, height, graticule);
+    try {
+      inner.set_color_matrix(selector);
+      return new Scopes(inner, width, height, graticule);
+    } catch (error) {
+      inner.free();
+      throw error;
+    }
+  }
+
+  /**
+   * Selects the RGB→YCbCr matrix for vectorscope, YCbCr parade, and QC.
+   * @param {'bt601'|'bt709'|'bt2020'} matrix
+   */
+  setColorMatrix(matrix) {
+    const m = resolveMode(COLOR_MATRICES, matrix, 'colour matrix');
+    this._inner.set_color_matrix(m);
   }
 
   /**
@@ -308,6 +327,50 @@ export class Scopes {
       };
     } finally {
       s.free();
+    }
+  }
+
+  /**
+   * Computes a lightweight colorist QC summary (no canvas render, no JSON).
+   *
+   * @param {VideoFrame|HTMLVideoElement|HTMLCanvasElement|OffscreenCanvas|ImageBitmap} source
+   * @param {boolean} [legalRange=true]
+   * @returns {Promise<Object>}
+   */
+  async qcSummary(source, legalRange = true) {
+    await this._loadFrame(source);
+    const q = this._inner.qc_summary_current(legalRange);
+    try {
+      return {
+        matrix: q.matrix,
+        legalRange: q.legal_range,
+        lumaMin: q.luma_min,
+        lumaP01: q.luma_p01,
+        lumaP05: q.luma_p05,
+        lumaMedian: q.luma_median,
+        lumaMean: q.luma_mean,
+        lumaP95: q.luma_p95,
+        lumaP99: q.luma_p99,
+        lumaMax: q.luma_max,
+        crushedBlacksPct: q.crushed_blacks_pct,
+        clippedHighlightsPct: q.clipped_highlights_pct,
+        shadowRgb: [q.shadow_r, q.shadow_g, q.shadow_b],
+        midtoneRgb: [q.midtone_r, q.midtone_g, q.midtone_b],
+        highlightRgb: [q.highlight_r, q.highlight_g, q.highlight_b],
+        chromaMean: q.chroma_mean,
+        chromaP95: q.chroma_p95,
+        chromaMax: q.chroma_max,
+        excursionPct: q.code_range_excursion_pct,
+        codeRangeExcursionPct: q.code_range_excursion_pct,
+        shadowCount: q.shadow_count,
+        midtoneCount: q.midtone_count,
+        highlightCount: q.highlight_count,
+        skinFraction: q.skin_fraction,
+        skinHueDeviation: q.skin_hue_deviation,
+        skinSampleCount: q.skin_sample_count,
+      };
+    } finally {
+      q.free();
     }
   }
 

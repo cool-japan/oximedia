@@ -371,32 +371,46 @@ pub fn draw_vectorscope_graticule(canvas: &mut Canvas, config: &ScopeConfig) {
         canvas.draw_circle(cx, cy, radius, colors::GRATICULE);
     }
 
-    // Draw SMPTE color bar target boxes (75% and 100% saturation)
-    // Approximate angles for color primaries (in degrees):
-    // Red: 104°, Yellow: 168°, Green: 241°, Cyan: 284°, Blue: 348°, Magenta: 61°
-    let targets = [
-        (104_f32, colors::RED),
-        (168_f32, colors::YELLOW),
-        (241_f32, colors::GREEN),
-        (284_f32, colors::CYAN),
-        (348_f32, colors::BLUE),
-        (61_f32, colors::MAGENTA),
+    // Matrix-accurate SMPTE 75% and 100% boxes for BT.601 / BT.709 / BT.2020.
+    // Positions follow the same Cb/Cr plot and `vectorscope_gain` as the trace.
+    let target_colors = [
+        colors::WHITE,
+        colors::YELLOW,
+        colors::CYAN,
+        colors::GREEN,
+        colors::MAGENTA,
+        colors::RED,
+        colors::BLUE,
     ];
-
-    for (angle, color) in &targets {
-        let rad = angle.to_radians();
-        let radius_75 = (max_radius * 3) / 4;
-
+    let gain = config.vectorscope_gain;
+    let plot = |cb: u8, cr: u8| -> (u32, u32) {
+        let cb_c = f32::from(cb) - 128.0;
+        let cr_c = f32::from(cr) - 128.0;
         #[allow(clippy::cast_possible_truncation)]
         #[allow(clippy::cast_sign_loss)]
-        let x = (cx as f32 + rad.cos() * radius_75 as f32) as u32;
+        let x = (cx as f32 + (cb_c * gain * max_radius as f32) / 128.0) as u32;
         #[allow(clippy::cast_possible_truncation)]
         #[allow(clippy::cast_sign_loss)]
-        let y = (cy as f32 - rad.sin() * radius_75 as f32) as u32;
+        let y = (cy as f32 - (cr_c * gain * max_radius as f32) / 128.0) as u32;
+        (x, y)
+    };
 
-        // Draw small target box
+    for (i, &(cb, cr)) in crate::vectorscope::smpte_color_bars_75_for(config.color_matrix)
+        .iter()
+        .enumerate()
+    {
+        let (x, y) = plot(cb, cr);
         if x >= 2 && y >= 2 && x < width - 2 && y < height - 2 {
-            canvas.draw_rect(x - 2, y - 2, 5, 5, *color);
+            canvas.draw_rect(x - 2, y - 2, 5, 5, target_colors[i]);
+        }
+    }
+    for (i, &(cb, cr)) in crate::vectorscope::smpte_color_bars_100_for(config.color_matrix)
+        .iter()
+        .enumerate()
+    {
+        let (x, y) = plot(cb, cr);
+        if x >= 3 && y >= 3 && x < width - 3 && y < height - 3 {
+            canvas.draw_rect(x - 3, y - 3, 7, 7, target_colors[i]);
         }
     }
 

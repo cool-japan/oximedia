@@ -33,12 +33,15 @@ mod false_color;
 mod font;
 mod graticule;
 mod histogram;
+mod qc_summary;
 mod renderer;
 mod vectorscope;
 mod waveform;
 
 pub use error::{Result as ScopeResult, ScopeError};
 pub use false_color::Preset as FalseColorPreset;
+pub use oximedia_web_core::YcbcrMatrix;
+pub use qc_summary::QcSummary;
 pub use renderer::{HistogramKind, ScopeRenderer, Stats, WaveformMode};
 pub use vectorscope::{hue, is_skin_tone, saturation};
 
@@ -113,7 +116,11 @@ impl Scopes {
     /// # Errors
     /// Throws if either dimension is zero.
     #[wasm_bindgen(constructor)]
-    pub fn new(scope_w: u32, scope_h: u32, graticule: bool) -> std::result::Result<Scopes, JsValue> {
+    pub fn new(
+        scope_w: u32,
+        scope_h: u32,
+        graticule: bool,
+    ) -> std::result::Result<Scopes, JsValue> {
         let inner = ScopeRenderer::new(scope_w, scope_h).map_err(js_err)?;
         Ok(Self {
             inner,
@@ -177,7 +184,14 @@ impl Scopes {
         self.ensure_frame()?;
         let mode = WaveformMode::from_u32(mode).map_err(js_err)?;
         self.inner
-            .waveform(&self.frame, self.frame_w, self.frame_h, mode, graticule, out)
+            .waveform(
+                &self.frame,
+                self.frame_w,
+                self.frame_h,
+                mode,
+                graticule,
+                out,
+            )
             .map_err(js_err)
     }
 
@@ -219,7 +233,14 @@ impl Scopes {
         self.ensure_frame()?;
         let kind = HistogramKind::from_u32(mode).map_err(js_err)?;
         self.inner
-            .histogram(&self.frame, self.frame_w, self.frame_h, kind, graticule, out)
+            .histogram(
+                &self.frame,
+                self.frame_w,
+                self.frame_h,
+                kind,
+                graticule,
+                out,
+            )
             .map_err(js_err)
     }
 
@@ -250,6 +271,63 @@ impl Scopes {
             .compute_stats(&self.frame, self.frame_w, self.frame_h)
             .map_err(js_err)?;
         Ok(ScopeStats { inner: stats })
+    }
+
+    /// Selects the RGB→YCbCr matrix (`0=BT.601`, `1=BT.709`, `2=BT.2020`).
+    ///
+    /// Default is BT.601, matching historical vectorscope / YCbCr parade math.
+    ///
+    /// # Errors
+    /// Throws if `matrix` is not 0, 1, or 2.
+    pub fn set_color_matrix(&mut self, matrix: u32) -> std::result::Result<(), JsValue> {
+        let matrix = YcbcrMatrix::from_u32(matrix)
+            .ok_or_else(|| js_err(ScopeError::InvalidMatrix(matrix)))?;
+        self.inner.set_color_matrix(matrix);
+        Ok(())
+    }
+
+    /// Currently selected colour-matrix selector (`0=BT.601`, `1=BT.709`, `2=BT.2020`).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn color_matrix(&self) -> u32 {
+        match self.inner.color_matrix() {
+            YcbcrMatrix::Bt601 => 0,
+            YcbcrMatrix::Bt709 => 1,
+            YcbcrMatrix::Bt2020 => 2,
+        }
+    }
+
+    /// Computes a lightweight colorist QC summary for `frame`.
+    ///
+    /// `legal_range` selects broadcast legal thresholds (`true`) or full-range
+    /// (`false`). Uses the currently selected colour matrix.
+    ///
+    /// # Errors
+    /// Throws on a wrong-length frame.
+    pub fn qc_summary(
+        &self,
+        frame: &[u8],
+        fw: u32,
+        fh: u32,
+        legal_range: bool,
+    ) -> std::result::Result<ScopeQcSummary, JsValue> {
+        let summary = self
+            .inner
+            .compute_qc(frame, fw, fh, legal_range)
+            .map_err(js_err)?;
+        Ok(ScopeQcSummary { inner: summary })
+    }
+
+    /// [`Scopes::qc_summary`] over the [`Scopes::load_frame`]-resident frame.
+    ///
+    /// # Errors
+    /// Throws if no frame is loaded, plus the plain method's errors.
+    pub fn qc_summary_current(
+        &self,
+        legal_range: bool,
+    ) -> std::result::Result<ScopeQcSummary, JsValue> {
+        self.ensure_frame()?;
+        self.qc_summary(&self.frame, self.frame_w, self.frame_h, legal_range)
     }
 
     /// The scope canvas width.
@@ -418,6 +496,239 @@ impl ScopeStats {
     }
 }
 
+/// Lightweight colorist QC summary with `f32` getters (no JSON).
+#[wasm_bindgen]
+pub struct ScopeQcSummary {
+    inner: QcSummary,
+}
+
+#[wasm_bindgen]
+impl ScopeQcSummary {
+    /// Matrix selector (`0=BT.601`, `1=BT.709`, `2=BT.2020`).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn matrix(&self) -> u32 {
+        self.inner.matrix
+    }
+
+    /// Whether legal-range thresholds were used.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn legal_range(&self) -> bool {
+        self.inner.legal_range
+    }
+
+    /// Minimum luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_min(&self) -> f32 {
+        self.inner.luma_min
+    }
+
+    /// Mean luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_mean(&self) -> f32 {
+        self.inner.luma_mean
+    }
+
+    /// Median luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_median(&self) -> f32 {
+        self.inner.luma_median
+    }
+
+    /// Maximum luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_max(&self) -> f32 {
+        self.inner.luma_max
+    }
+
+    /// 1st-percentile luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_p01(&self) -> f32 {
+        self.inner.luma_p01
+    }
+
+    /// 5th-percentile luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_p05(&self) -> f32 {
+        self.inner.luma_p05
+    }
+
+    /// 95th-percentile luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_p95(&self) -> f32 {
+        self.inner.luma_p95
+    }
+
+    /// 99th-percentile luma.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn luma_p99(&self) -> f32 {
+        self.inner.luma_p99
+    }
+
+    /// Crushed-blacks percentage.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn crushed_blacks_pct(&self) -> f32 {
+        self.inner.crushed_blacks_pct
+    }
+
+    /// Clipped-highlights percentage.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn clipped_highlights_pct(&self) -> f32 {
+        self.inner.clipped_highlights_pct
+    }
+
+    /// Shadow mean red.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn shadow_r(&self) -> f32 {
+        self.inner.shadow_rgb[0]
+    }
+
+    /// Shadow mean green.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn shadow_g(&self) -> f32 {
+        self.inner.shadow_rgb[1]
+    }
+
+    /// Shadow mean blue.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn shadow_b(&self) -> f32 {
+        self.inner.shadow_rgb[2]
+    }
+
+    /// Midtone mean red.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn midtone_r(&self) -> f32 {
+        self.inner.midtone_rgb[0]
+    }
+
+    /// Midtone mean green.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn midtone_g(&self) -> f32 {
+        self.inner.midtone_rgb[1]
+    }
+
+    /// Midtone mean blue.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn midtone_b(&self) -> f32 {
+        self.inner.midtone_rgb[2]
+    }
+
+    /// Highlight mean red.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn highlight_r(&self) -> f32 {
+        self.inner.highlight_rgb[0]
+    }
+
+    /// Highlight mean green.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn highlight_g(&self) -> f32 {
+        self.inner.highlight_rgb[1]
+    }
+
+    /// Highlight mean blue.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn highlight_b(&self) -> f32 {
+        self.inner.highlight_rgb[2]
+    }
+
+    /// Mean chroma magnitude.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn chroma_mean(&self) -> f32 {
+        self.inner.chroma_mean
+    }
+
+    /// 95th-percentile chroma magnitude.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn chroma_p95(&self) -> f32 {
+        self.inner.chroma_p95
+    }
+
+    /// Maximum chroma magnitude.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn chroma_max(&self) -> f32 {
+        self.inner.chroma_max
+    }
+
+    /// Code-range excursion percentage (not a CIE gamut measurement).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn excursion_pct(&self) -> f32 {
+        self.inner.code_range_excursion_pct
+    }
+
+    /// Code-range excursion percentage (not a CIE gamut measurement).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn code_range_excursion_pct(&self) -> f32 {
+        self.inner.code_range_excursion_pct
+    }
+
+    /// Shadow sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn shadow_count(&self) -> u32 {
+        self.inner.shadow_count
+    }
+
+    /// Midtone sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn midtone_count(&self) -> u32 {
+        self.inner.midtone_count
+    }
+
+    /// Highlight sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn highlight_count(&self) -> u32 {
+        self.inner.highlight_count
+    }
+
+    /// Mid-luma skin sample count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn skin_sample_count(&self) -> u32 {
+        self.inner.skin_sample_count
+    }
+
+    /// Mid-luma skin-hue fraction.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn skin_fraction(&self) -> f32 {
+        self.inner.skin_fraction
+    }
+
+    /// Mean skin-hue deviation from the Cb/Cr I-line (~132.5° for BT.601).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn skin_hue_deviation(&self) -> f32 {
+        self.inner.skin_hue_deviation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,7 +743,9 @@ mod tests {
         let (sw, sh) = (96u32, 64u32);
         let mut scopes = Scopes::new(sw, sh, true).expect("scopes");
         let (fw, fh) = (32u32, 16u32);
-        let frame: Vec<u8> = (0..fw * fh * 4).map(|i| (i.wrapping_mul(37)) as u8).collect();
+        let frame: Vec<u8> = (0..fw * fh * 4)
+            .map(|i| (i.wrapping_mul(37)) as u8)
+            .collect();
         let mut plain = vec![0u8; (sw * sh * 4) as usize];
         let mut resident = vec![0u8; (sw * sh * 4) as usize];
 
@@ -445,8 +758,12 @@ mod tests {
         scopes.load_frame(&frame, fw, fh).expect("load");
         assert!(scopes.has_frame());
 
-        scopes.waveform(&frame, fw, fh, 1, true, &mut plain).expect("wf");
-        scopes.waveform_current(1, true, &mut resident).expect("wf current");
+        scopes
+            .waveform(&frame, fw, fh, 1, true, &mut plain)
+            .expect("wf");
+        scopes
+            .waveform_current(1, true, &mut resident)
+            .expect("wf current");
         assert_eq!(plain, resident, "waveform mismatch");
 
         scopes
@@ -457,12 +774,20 @@ mod tests {
             .expect("vs current");
         assert_eq!(plain, resident, "vectorscope mismatch");
 
-        scopes.histogram(&frame, fw, fh, 1, true, &mut plain).expect("h");
-        scopes.histogram_current(1, true, &mut resident).expect("h current");
+        scopes
+            .histogram(&frame, fw, fh, 1, true, &mut plain)
+            .expect("h");
+        scopes
+            .histogram_current(1, true, &mut resident)
+            .expect("h current");
         assert_eq!(plain, resident, "histogram mismatch");
 
-        scopes.false_color(&frame, fw, fh, 1, &mut plain).expect("fc");
-        scopes.false_color_current(1, &mut resident).expect("fc current");
+        scopes
+            .false_color(&frame, fw, fh, 1, &mut plain)
+            .expect("fc");
+        scopes
+            .false_color_current(1, &mut resident)
+            .expect("fc current");
         assert_eq!(plain, resident, "false colour mismatch");
 
         // Bad geometry is rejected without disturbing the resident frame.

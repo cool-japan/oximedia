@@ -121,13 +121,12 @@ no chroma to plot.
 
 ## Limitations
 
-- **Vectorscope chroma math is BT.601, matching upstream.** The vectorscope
-  (and the other chroma-plotting scope math in `oximedia-web-scopes`) uses
-  `oximedia-web-core`'s BT.601 fixed-point Y'CbCr kernel — bit-exact with
-  the native `oximedia-scopes` crate it was ported from, IRE/graticule
-  quirks included. Luma, histogram, false-colour, and stats readouts use
-  BT.709 instead. This split is inherited from upstream, not a bug
-  introduced during the port.
+- **Vectorscope chroma math defaults to BT.601, matching upstream.** The
+  vectorscope and YCbCr parade use `oximedia-web-core`'s fixed-point Y'CbCr
+  kernels — bit-exact with the native `oximedia-scopes` crate. Call
+  `set_color_matrix(0|1|2)` to select BT.601 / BT.709 / BT.2020. Luma,
+  histogram, false-colour, and the original stats readouts still use BT.709.
+  `qc_summary` follows the selected matrix and can report legal or full range.
 - **Two different things are both called "ACES" in `oximedia-web-color`,
   and neither is the Academy reference transform.** `'aces'` is the
   Narkowicz-2015 *fitted* filmic curve (the common real-time

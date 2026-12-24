@@ -25,6 +25,9 @@ export type HistogramMode = 'luma' | 'rgb';
 /** False-colour palette. */
 export type FalseColorPreset = 'spectrum' | 'arri';
 
+/** ITU-R colour matrix for vectorscope / YCbCr parade / QC. */
+export type ColorMatrix = 'bt601' | 'bt709' | 'bt2020';
+
 /** Options accepted by {@link Scopes.create}. */
 export interface ScopesOptions {
   /** Output canvas width in pixels. Default `512`. */
@@ -33,6 +36,8 @@ export interface ScopesOptions {
   height?: number;
   /** Default graticule preference for the vectorscope / histogram. Default `true`. */
   graticule?: boolean;
+  /** Vectorscope / YCbCr / QC matrix. Default `'bt601'`. */
+  matrix?: ColorMatrix;
 }
 
 /** Options for {@link Scopes.waveform}. */
@@ -117,8 +122,44 @@ export class Scopes {
   /** Computes luma statistics for a frame (no canvas render). */
   stats(source: FrameSource): Promise<ScopeStats>;
 
+  /** Selects the RGB→YCbCr matrix used by vectorscope, YCbCr parade, and QC. */
+  setColorMatrix(matrix: ColorMatrix): void;
+
+  /** Computes a lightweight colorist QC summary (no canvas render). */
+  qcSummary(source: FrameSource, legalRange?: boolean): Promise<ScopeQcSummary>;
+
   /** Releases the underlying wasm renderer. */
   free(): void;
+}
+
+/** Lightweight colorist QC summary. */
+export interface ScopeQcSummary {
+  matrix: number;
+  legalRange: boolean;
+  lumaMin: number;
+  lumaP01: number;
+  lumaP05: number;
+  lumaMedian: number;
+  lumaMean: number;
+  lumaP95: number;
+  lumaP99: number;
+  lumaMax: number;
+  crushedBlacksPct: number;
+  clippedHighlightsPct: number;
+  shadowRgb: [number, number, number];
+  midtoneRgb: [number, number, number];
+  highlightRgb: [number, number, number];
+  chromaMean: number;
+  chromaP95: number;
+  chromaMax: number;
+  excursionPct: number;
+  codeRangeExcursionPct: number;
+  shadowCount: number;
+  midtoneCount: number;
+  highlightCount: number;
+  skinFraction: number;
+  skinHueDeviation: number;
+  skinSampleCount: number;
 }
 
 export default Scopes;

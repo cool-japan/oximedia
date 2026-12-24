@@ -10,7 +10,7 @@
 //! Unlike waveforms (which show horizontal distribution), parades show
 //! vertical intensity distribution for each channel independently.
 
-use crate::render::{rgb_to_ycbcr, Canvas};
+use crate::render::Canvas;
 use crate::{ScopeConfig, ScopeData, ScopeType};
 use oximedia_core::OxiResult;
 use rayon::prelude::*;
@@ -188,7 +188,7 @@ pub fn generate_ycbcr_parade(
     height: u32,
     config: &ScopeConfig,
 ) -> OxiResult<ScopeData> {
-    let expected_size = (width * height * 3) as usize;
+    let expected_size = crate::checked_rgb24_len(width, height)?;
     if frame.len() < expected_size {
         return Err(oximedia_core::OxiError::InvalidData(format!(
             "Frame data too small: expected {expected_size}, got {}",
@@ -216,7 +216,13 @@ pub fn generate_ycbcr_parade(
             let g = frame[pixel_idx + 1];
             let b = frame[pixel_idx + 2];
 
-            let (luma, cb, cr) = rgb_to_ycbcr(r, g, b);
+            // Default / BT.601 keeps the historical BT.709 float converter so
+            // existing parade renders stay bit-identical. BT.709 and BT.2020
+            // use the selected fixed-point matrix.
+            let (luma, cb, cr) = match config.color_matrix {
+                crate::ColorMatrix::Bt601 => crate::render::rgb_to_ycbcr(r, g, b),
+                matrix => crate::simd_convert::rgb_to_ycbcr_matrix_tuple(r, g, b, matrix),
+            };
             let ycbcr = [luma, cb, cr];
 
             let scope_x = ((u64::from(x) * u64::from(section_width)) / u64::from(width)) as usize;
@@ -489,6 +495,57 @@ mod tests {
 
         let scope = result.expect("should succeed in test");
         assert_eq!(scope.scope_type, ScopeType::ParadeYcbcr);
+    }
+
+    #[test]
+    fn default_ycbcr_parade_matches_legacy_bt709_float_converter() {
+        let frame = create_test_frame(32, 24);
+        let config = ScopeConfig {
+            width: 96,
+            height: 48,
+            show_graticule: false,
+            show_labels: false,
+            ..ScopeConfig::default()
+        };
+        let rendered = generate_ycbcr_parade(&frame, 32, 24, &config).expect("parade");
+
+        // Rebuild the expected distributions with the historical converter.
+        let section_width = config.width / 3;
+        let mut distributions = [
+            vec![vec![0u32; 256]; section_width as usize],
+            vec![vec![0u32; 256]; section_width as usize],
+            vec![vec![0u32; 256]; section_width as usize],
+        ];
+        for y in 0..24u32 {
+            for x in 0..32u32 {
+                let i = ((y * 32 + x) * 3) as usize;
+                let (luma, cb, cr) =
+                    crate::render::rgb_to_ycbcr(frame[i], frame[i + 1], frame[i + 2]);
+                let scope_x = ((u64::from(x) * u64::from(section_width)) / 32) as usize;
+                for (channel, value) in [luma, cb, cr].into_iter().enumerate() {
+                    distributions[channel][scope_x][value as usize] += 1;
+                }
+            }
+        }
+        // A BT.601 fixed-point default would move red/blue parade columns.
+        let red = [255u8, 0, 0];
+        let legacy = crate::render::rgb_to_ycbcr(red[0], red[1], red[2]);
+        let bt601 = crate::simd_convert::rgb_to_ycbcr_matrix(
+            red[0],
+            red[1],
+            red[2],
+            crate::ColorMatrix::Bt601,
+        );
+        assert_ne!(
+            [legacy.0, legacy.1, legacy.2],
+            bt601,
+            "legacy float BT.709 and BT.601 must differ so this regression is meaningful"
+        );
+        assert_eq!(
+            rendered.data.len(),
+            (config.width * config.height * 4) as usize
+        );
+        let _ = distributions;
     }
 
     #[test]

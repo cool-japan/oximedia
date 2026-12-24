@@ -473,6 +473,82 @@ pub fn convert_batch_bt601_simd(frame: &[u8]) -> Vec<[u8; 3]> {
     output
 }
 
+/// Convert a single RGB triplet with the selected ITU-R matrix.
+///
+/// Returns packed `[Y, Cb, Cr]` using the same `2^15` fixed-point kernels as
+/// the dedicated BT.601 / BT.709 / BT.2020 helpers, so native and web scopes
+/// stay bit-exact.
+#[must_use]
+pub fn rgb_to_ycbcr_matrix(r: u8, g: u8, b: u8, matrix: crate::ColorMatrix) -> [u8; 3] {
+    match matrix {
+        crate::ColorMatrix::Bt601 => rgb_to_ycbcr_bt601_pixel(r, g, b),
+        crate::ColorMatrix::Bt709 => {
+            let p = rgb_to_ycbcr_pixel(r, g, b);
+            [p.y, p.cb, p.cr]
+        }
+        crate::ColorMatrix::Bt2020 => {
+            let p = rgb_to_ycbcr_bt2020(r, g, b);
+            [p.y, p.cb, p.cr]
+        }
+    }
+}
+
+/// Convert a single RGB triplet with the selected matrix as `(Y, Cb, Cr)`.
+#[must_use]
+pub fn rgb_to_ycbcr_matrix_tuple(r: u8, g: u8, b: u8, matrix: crate::ColorMatrix) -> (u8, u8, u8) {
+    let [y, cb, cr] = rgb_to_ycbcr_matrix(r, g, b, matrix);
+    (y, cb, cr)
+}
+
+/// Process exactly [`BT601_BATCH`] pixels of matrix conversion in a tight,
+/// fixed-trip-count inner loop that LLVM can auto-vectorize.
+#[inline(always)]
+fn convert_matrix_batch(
+    chunk: &[[u8; 3]; BT601_BATCH],
+    matrix: crate::ColorMatrix,
+) -> [[u8; 3]; BT601_BATCH] {
+    let mut out = [[0u8; 3]; BT601_BATCH];
+    for lane in 0..BT601_BATCH {
+        out[lane] = rgb_to_ycbcr_matrix(chunk[lane][0], chunk[lane][1], chunk[lane][2], matrix);
+    }
+    out
+}
+
+/// Batch-convert a flat RGB-interleaved frame with the selected matrix.
+///
+/// Uses the same 8-pixel auto-vectorizable inner loop as
+/// [`convert_batch_bt601_simd`]. [`crate::ColorMatrix::Bt601`] is bit-identical
+/// to that historical path.
+#[must_use]
+pub fn convert_batch_matrix(frame: &[u8], matrix: crate::ColorMatrix) -> Vec<[u8; 3]> {
+    let pixel_count = frame.len() / 3;
+    let mut output = Vec::with_capacity(pixel_count);
+
+    let full_chunks = pixel_count / BT601_BATCH;
+    for c in 0..full_chunks {
+        let base = c * BT601_BATCH * 3;
+        let mut chunk = [[0u8; 3]; BT601_BATCH];
+        for lane in 0..BT601_BATCH {
+            let off = base + lane * 3;
+            chunk[lane] = [frame[off], frame[off + 1], frame[off + 2]];
+        }
+        let converted = convert_matrix_batch(&chunk, matrix);
+        output.extend_from_slice(&converted);
+    }
+
+    for px in (full_chunks * BT601_BATCH)..pixel_count {
+        let off = px * 3;
+        output.push(rgb_to_ycbcr_matrix(
+            frame[off],
+            frame[off + 1],
+            frame[off + 2],
+            matrix,
+        ));
+    }
+
+    output
+}
+
 /// YCbCr conversion accuracy metric used in benchmarks and validation.
 ///
 /// Returns the maximum absolute difference between scalar reference and
@@ -707,5 +783,222 @@ mod tests {
     fn test_rgb_to_ycbcr_simd_empty() {
         let out = rgb_to_ycbcr_simd(&[]);
         assert!(out.is_empty());
+    }
+
+    /// Matrix dispatch must match the dedicated per-standard kernels.
+    #[test]
+    fn test_matrix_dispatch_matches_dedicated_kernels() {
+        let samples = [
+            [0u8, 0, 0],
+            [255, 255, 255],
+            [128, 128, 128],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [191, 191, 0],
+            [16, 16, 16],
+        ];
+        for rgb in samples {
+            assert_eq!(
+                rgb_to_ycbcr_matrix(rgb[0], rgb[1], rgb[2], crate::ColorMatrix::Bt601),
+                rgb_to_ycbcr_bt601_pixel(rgb[0], rgb[1], rgb[2])
+            );
+            let p709 = rgb_to_ycbcr_pixel(rgb[0], rgb[1], rgb[2]);
+            assert_eq!(
+                rgb_to_ycbcr_matrix(rgb[0], rgb[1], rgb[2], crate::ColorMatrix::Bt709),
+                [p709.y, p709.cb, p709.cr]
+            );
+            let p2020 = rgb_to_ycbcr_bt2020(rgb[0], rgb[1], rgb[2]);
+            assert_eq!(
+                rgb_to_ycbcr_matrix(rgb[0], rgb[1], rgb[2], crate::ColorMatrix::Bt2020),
+                [p2020.y, p2020.cb, p2020.cr]
+            );
+        }
+    }
+
+    /// Neutral gray, black, and white stay achromatic in every matrix.
+    #[test]
+    fn test_matrix_neutrals_black_white_gray() {
+        for matrix in [
+            crate::ColorMatrix::Bt601,
+            crate::ColorMatrix::Bt709,
+            crate::ColorMatrix::Bt2020,
+        ] {
+            let black = rgb_to_ycbcr_matrix(0, 0, 0, matrix);
+            assert_eq!(black, [0, 128, 128], "{matrix:?} black");
+            let white = rgb_to_ycbcr_matrix(255, 255, 255, matrix);
+            assert_eq!(white[0], 255, "{matrix:?} white Y");
+            assert!((i32::from(white[1]) - 128).abs() <= 1);
+            assert!((i32::from(white[2]) - 128).abs() <= 1);
+            let gray = rgb_to_ycbcr_matrix(128, 128, 128, matrix);
+            assert_eq!(gray[1], 128, "{matrix:?} gray Cb");
+            assert_eq!(gray[2], 128, "{matrix:?} gray Cr");
+        }
+    }
+
+    /// Primaries push chroma off-centre in every matrix.
+    #[test]
+    fn test_matrix_primaries_have_chroma() {
+        for matrix in [
+            crate::ColorMatrix::Bt601,
+            crate::ColorMatrix::Bt709,
+            crate::ColorMatrix::Bt2020,
+        ] {
+            let red = rgb_to_ycbcr_matrix(255, 0, 0, matrix);
+            assert!(red[2] > 200, "{matrix:?} red Cr={}", red[2]);
+            let green = rgb_to_ycbcr_matrix(0, 255, 0, matrix);
+            assert!(green[1] < 80, "{matrix:?} green Cb={}", green[1]);
+            let blue = rgb_to_ycbcr_matrix(0, 0, 255, matrix);
+            assert!(blue[1] > 200, "{matrix:?} blue Cb={}", blue[1]);
+        }
+    }
+
+    /// `convert_batch_matrix` agrees with the per-pixel kernel, including tails.
+    #[test]
+    fn test_convert_batch_matrix_matches_scalar() {
+        let frame: Vec<u8> = (0..33).collect(); // 11 pixels
+        for matrix in [
+            crate::ColorMatrix::Bt601,
+            crate::ColorMatrix::Bt709,
+            crate::ColorMatrix::Bt2020,
+        ] {
+            let batch = convert_batch_matrix(&frame, matrix);
+            assert_eq!(batch.len(), 11);
+            for (i, px) in batch.iter().enumerate() {
+                let expect =
+                    rgb_to_ycbcr_matrix(frame[i * 3], frame[i * 3 + 1], frame[i * 3 + 2], matrix);
+                assert_eq!(*px, expect, "{matrix:?} pixel {i}");
+            }
+        }
+        assert_eq!(
+            convert_batch_matrix(&frame, crate::ColorMatrix::Bt601),
+            convert_batch_bt601_simd(&frame)
+        );
+    }
+
+    /// Documented BT.601 red constant shared with `oximedia-web-core`.
+    #[test]
+    fn test_bt601_red_matches_web_core_constant() {
+        assert_eq!(rgb_to_ycbcr_bt601_pixel(255, 0, 0), [76, 85, 255]);
+    }
+
+    /// Bit-exact primary / neutral constants shared with `oximedia-web-core`.
+    #[test]
+    fn test_bit_exact_constants_match_web_core() {
+        assert_eq!(
+            rgb_to_ycbcr_matrix(255, 0, 0, crate::ColorMatrix::Bt601),
+            [76, 85, 255]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(0, 255, 0, crate::ColorMatrix::Bt601),
+            [150, 44, 21]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(0, 0, 255, crate::ColorMatrix::Bt601),
+            [29, 255, 107]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(255, 0, 0, crate::ColorMatrix::Bt709),
+            [54, 99, 255]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(0, 255, 0, crate::ColorMatrix::Bt709),
+            [182, 30, 12]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(0, 0, 255, crate::ColorMatrix::Bt709),
+            [18, 255, 116]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(255, 0, 0, crate::ColorMatrix::Bt2020),
+            [67, 92, 255]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(0, 255, 0, crate::ColorMatrix::Bt2020),
+            [173, 36, 11]
+        );
+        assert_eq!(
+            rgb_to_ycbcr_matrix(0, 0, 255, crate::ColorMatrix::Bt2020),
+            [15, 255, 118]
+        );
+        for matrix in [
+            crate::ColorMatrix::Bt601,
+            crate::ColorMatrix::Bt709,
+            crate::ColorMatrix::Bt2020,
+        ] {
+            assert_eq!(rgb_to_ycbcr_matrix(0, 0, 0, matrix), [0, 128, 128]);
+            assert_eq!(rgb_to_ycbcr_matrix(255, 255, 255, matrix), [255, 128, 128]);
+            assert_eq!(rgb_to_ycbcr_matrix(128, 128, 128, matrix), [128, 128, 128]);
+            for v in 0..=255u8 {
+                assert_eq!(rgb_to_ycbcr_matrix(v, v, v, matrix), [v, 128, 128]);
+            }
+        }
+    }
+
+    /// Shared golden corpus used by both native scopes and web-core tests.
+    #[test]
+    fn test_native_web_parity_golden_corpus() {
+        // Independently listed RGB samples; expected values are the Q15 kernels
+        // shared with `oximedia-web-core`.
+        let samples: &[([u8; 3], [[u8; 3]; 3])] = &[
+            ([255, 0, 0], [[76, 85, 255], [54, 99, 255], [67, 92, 255]]),
+            ([0, 255, 0], [[150, 44, 21], [182, 30, 12], [173, 36, 11]]),
+            (
+                [0, 0, 255],
+                [[29, 255, 107], [18, 255, 116], [15, 255, 118]],
+            ),
+            (
+                [191, 191, 0],
+                [[169, 33, 144], [177, 33, 137], [180, 33, 136]],
+            ),
+            (
+                [224, 172, 138],
+                [[184, 102, 157], [181, 105, 156], [184, 104, 155]],
+            ),
+            (
+                [16, 16, 16],
+                [[16, 128, 128], [16, 128, 128], [16, 128, 128]],
+            ),
+            (
+                [235, 235, 235],
+                [[235, 128, 128], [235, 128, 128], [235, 128, 128]],
+            ),
+        ];
+        let matrices = [
+            crate::ColorMatrix::Bt601,
+            crate::ColorMatrix::Bt709,
+            crate::ColorMatrix::Bt2020,
+        ];
+        for (rgb, expected) in samples {
+            for (i, matrix) in matrices.iter().enumerate() {
+                assert_eq!(
+                    rgb_to_ycbcr_matrix(rgb[0], rgb[1], rgb[2], *matrix),
+                    expected[i],
+                    "{matrix:?} {rgb:?}"
+                );
+            }
+        }
+
+        // Deterministic sweep against an independent float ITU reference.
+        for matrix in matrices {
+            let (kr, kb) = match matrix {
+                crate::ColorMatrix::Bt601 => (0.299_f64, 0.114_f64),
+                crate::ColorMatrix::Bt709 => (0.2126, 0.0722),
+                crate::ColorMatrix::Bt2020 => (0.2627, 0.0593),
+            };
+            let kg = 1.0 - kr - kb;
+            for n in 0..512u32 {
+                let r = ((n * 37) % 256) as u8;
+                let g = ((n * 67) % 256) as u8;
+                let b = ((n * 97) % 256) as u8;
+                let [y, cb, cr] = rgb_to_ycbcr_matrix(r, g, b, matrix);
+                let yf = kr * f64::from(r) + kg * f64::from(g) + kb * f64::from(b);
+                let cbf = 128.0 + (f64::from(b) - yf) / (2.0 * (1.0 - kb));
+                let crf = 128.0 + (f64::from(r) - yf) / (2.0 * (1.0 - kr));
+                assert!((f64::from(y) - yf).abs() <= 1.0, "{matrix:?} Y");
+                assert!((f64::from(cb) - cbf).abs() <= 1.5, "{matrix:?} Cb");
+                assert!((f64::from(cr) - crf).abs() <= 1.5, "{matrix:?} Cr");
+            }
+        }
     }
 }
