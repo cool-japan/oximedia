@@ -7,10 +7,11 @@
 //! - Timing information (entry point, duration, source duration)
 //! - Composition timecode
 
+use crate::xml_walk::{parse_date, parse_number, parse_uuid, walk, Step};
 use crate::{ImfError, ImfResult};
 use chrono::{DateTime, Utc};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::Writer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -99,7 +100,7 @@ impl FromStr for EditRate {
     type Err = ImfError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<&str> = s.split(' ').collect();
+        let parts: Vec<&str> = s.split_whitespace().collect();
         if parts.len() != 2 {
             return Err(ImfError::InvalidEditRate(format!(
                 "Expected 'numerator denominator', got '{s}'"
@@ -273,9 +274,10 @@ impl Resource {
 
     /// Get the effective duration (considering entry point and source duration)
     pub fn effective_duration(&self) -> u64 {
-        self.source_duration
-            .unwrap_or(self.intrinsic_duration - self.entry_point.unwrap_or(0))
-            * u64::from(self.repeat_count)
+        self.source_duration.unwrap_or_else(|| {
+            self.intrinsic_duration
+                .saturating_sub(self.entry_point.unwrap_or(0))
+        }) * u64::from(self.repeat_count)
     }
 
     /// Set source encoding
@@ -643,222 +645,167 @@ struct CplParser;
 impl CplParser {
     #[allow(clippy::too_many_lines)]
     fn parse<R: BufRead>(reader: R) -> ImfResult<CompositionPlaylist> {
-        let mut xml_reader = Reader::from_reader(reader);
-        xml_reader.config_mut().trim_text(true);
+        /// A resource as read; its edit rate may have to come from the composition.
+        #[derive(Default)]
+        struct Draft {
+            id: Option<Uuid>,
+            edit_rate: Option<EditRate>,
+            intrinsic_duration: Option<u64>,
+            entry_point: Option<u64>,
+            source_duration: Option<u64>,
+            repeat_count: Option<u32>,
+            track_file_id: Option<Uuid>,
+            source_encoding: Option<String>,
+            hash: Option<String>,
+        }
+        fn need<T>(value: Option<T>, what: &str) -> ImfResult<T> {
+            value.ok_or_else(|| ImfError::MissingElement(what.to_string()))
+        }
 
-        let mut buf = Vec::new();
-        let mut text_buffer = String::new();
-
-        // CPL fields
-        let mut id: Option<Uuid> = None;
-        let mut annotation: Option<String> = None;
-        let mut issue_date: Option<DateTime<Utc>> = None;
-        let mut issuer: Option<String> = None;
-        let mut creator: Option<String> = None;
-        let mut content_originator: Option<String> = None;
-        let mut content_title: Option<String> = None;
-        let mut content_kind: Option<String> = None;
-        let mut edit_rate: Option<EditRate> = None;
+        let mut id = None;
+        let mut annotation = None;
+        let mut issue_date = None;
+        let mut issuer = None;
+        let mut creator = None;
+        let mut content_originator = None;
+        let mut content_title = None;
+        let mut content_kind = None;
+        let mut edit_rate = None;
         let mut segments: Vec<Segment> = Vec::new();
 
-        // State for parsing nested structures
-        let mut in_segment = false;
-        let mut current_segment: Option<Segment> = None;
-        let mut in_sequence = false;
-        let mut current_sequence: Option<Sequence> = None;
-        let mut in_resource = false;
-        let mut current_resource_data: HashMap<String, String> = HashMap::new();
-        let mut current_element;
+        let mut segment = Segment::new(Uuid::nil());
+        let mut sequence = Sequence::new(Uuid::nil(), SequenceType::Unknown, Uuid::nil());
+        let mut draft = Draft::default();
+        let mut marker_label = None;
+        let mut marker_offset = None;
+        let mut marker_annotation = None;
 
-        loop {
-            match xml_reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) => {
-                    current_element = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    text_buffer.clear();
-
-                    match current_element.as_str() {
-                        "SegmentList" | "Segment" => {
-                            if current_element == "Segment" {
-                                in_segment = true;
-                                current_segment = Some(Segment::new(Uuid::new_v4()));
-                            }
+        walk(reader, |step| {
+            // Everything else is told apart by its place in the document.
+            let (path, text, start) = match &step {
+                Step::Start(path, _) => (*path, "", true),
+                Step::End(path, text) => (*path, *text, false),
+            };
+            let inside = match path {
+                ["CompositionPlaylist", name] => {
+                    if !start {
+                        match *name {
+                            "Id" => id = Some(parse_uuid(text)?),
+                            "Annotation" => annotation = Some(text.to_string()),
+                            "IssueDate" => issue_date = Some(parse_date(text)?),
+                            "Issuer" => issuer = Some(text.to_string()),
+                            "Creator" => creator = Some(text.to_string()),
+                            "ContentOriginator" => content_originator = Some(text.to_string()),
+                            "ContentTitle" => content_title = Some(text.to_string()),
+                            "ContentKind" => content_kind = Some(text.to_string()),
+                            "EditRate" => edit_rate = Some(EditRate::from_str(text)?),
+                            _ => {}
                         }
-                        "SequenceList" | "MainImageSequence" | "MainAudioSequence"
-                        | "MarkerSequence" => {
-                            if current_element != "SequenceList" {
-                                in_sequence = true;
-                                let seq_type = SequenceType::from_str(&current_element)?;
-                                current_sequence =
-                                    Some(Sequence::new(Uuid::new_v4(), seq_type, Uuid::new_v4()));
-                            }
-                        }
-                        "ResourceList" | "Resource" => {
-                            if current_element == "Resource" {
-                                in_resource = true;
-                                current_resource_data.clear();
-                            }
-                        }
+                    }
+                    return Ok(());
+                }
+                ["CompositionPlaylist", "SegmentList", "Segment", inside @ ..] => inside,
+                _ => return Ok(()),
+            };
+            match (inside, start) {
+                ([], true) => segment = Segment::new(Uuid::nil()),
+                ([], false) => {
+                    segments.push(std::mem::replace(&mut segment, Segment::new(Uuid::nil())));
+                }
+                (["Id"], false) => segment.id = parse_uuid(text)?,
+                (["Annotation"], false) => segment.set_annotation(text.to_string()),
+                (["SequenceList", name], true) => {
+                    sequence =
+                        Sequence::new(Uuid::nil(), SequenceType::from_str(name)?, Uuid::nil());
+                }
+                (["SequenceList", _], false) => segment.add_sequence(std::mem::replace(
+                    &mut sequence,
+                    Sequence::new(Uuid::nil(), SequenceType::Unknown, Uuid::nil()),
+                )),
+                (["SequenceList", _, "Id"], false) => sequence.id = parse_uuid(text)?,
+                (["SequenceList", _, "TrackId"], false) => sequence.track_id = parse_uuid(text)?,
+                (["SequenceList", _, "ResourceList", "Resource"], true) => draft = Draft::default(),
+                (["SequenceList", _, "ResourceList", "Resource"], false) => {
+                    let draft = std::mem::take(&mut draft);
+                    // A marker resource has no track file; its length still counts.
+                    let track_file_id = if sequence.sequence_type == SequenceType::Marker {
+                        draft.track_file_id.unwrap_or(Uuid::nil())
+                    } else {
+                        need(draft.track_file_id, "TrackFileId")?
+                    };
+                    let mut resource = Resource::new(
+                        need(draft.id, "Resource Id")?,
+                        // The edit rate of the composition holds where the resource gives none.
+                        need(draft.edit_rate.or(edit_rate), "EditRate")?,
+                        need(draft.intrinsic_duration, "IntrinsicDuration")?,
+                        draft.entry_point,
+                        draft.source_duration,
+                        draft.repeat_count.unwrap_or(1),
+                        track_file_id,
+                    );
+                    resource.source_encoding = draft.source_encoding;
+                    resource.hash = draft.hash;
+                    sequence.add_resource(resource);
+                }
+                (["SequenceList", _, "ResourceList", "Resource", "Marker"], false) => {
+                    // Markers carry no identifier of their own.
+                    let mut marker = Marker::new(
+                        Uuid::nil(),
+                        need(marker_label.take(), "Marker Label")?,
+                        need(marker_offset.take(), "Marker Offset")?,
+                    );
+                    marker.annotation = marker_annotation.take();
+                    sequence.add_marker(marker);
+                }
+                (["SequenceList", _, "ResourceList", "Resource", name], false) => match *name {
+                    "Id" => draft.id = Some(parse_uuid(text)?),
+                    "EditRate" => draft.edit_rate = Some(EditRate::from_str(text)?),
+                    "IntrinsicDuration" => {
+                        draft.intrinsic_duration = Some(parse_number(text, "IntrinsicDuration")?);
+                    }
+                    "EntryPoint" => draft.entry_point = Some(parse_number(text, "EntryPoint")?),
+                    "SourceDuration" => {
+                        draft.source_duration = Some(parse_number(text, "SourceDuration")?);
+                    }
+                    "RepeatCount" => draft.repeat_count = Some(parse_number(text, "RepeatCount")?),
+                    "TrackFileId" => draft.track_file_id = Some(parse_uuid(text)?),
+                    "SourceEncoding" => draft.source_encoding = Some(text.to_string()),
+                    "Hash" => draft.hash = Some(text.to_string()),
+                    _ => {}
+                },
+                (["SequenceList", _, "ResourceList", "Resource", "Marker", name], false) => {
+                    match *name {
+                        "Label" => marker_label = Some(text.to_string()),
+                        "Offset" => marker_offset = Some(parse_number(text, "marker Offset")?),
+                        "Annotation" => marker_annotation = Some(text.to_string()),
                         _ => {}
                     }
                 }
-                Ok(Event::Text(e)) => {
-                    text_buffer = String::from_utf8_lossy(e.as_ref()).to_string();
-                }
-                Ok(Event::End(e)) => {
-                    let element_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-
-                    if in_resource {
-                        match element_name.as_str() {
-                            "Id" | "EditRate" | "IntrinsicDuration" | "EntryPoint"
-                            | "SourceDuration" | "RepeatCount" | "TrackFileId" => {
-                                current_resource_data
-                                    .insert(element_name.clone(), text_buffer.clone());
-                            }
-                            "Resource" => {
-                                if let Some(ref mut seq) = current_sequence {
-                                    let resource = Self::build_resource(&current_resource_data)?;
-                                    seq.add_resource(resource);
-                                }
-                                in_resource = false;
-                            }
-                            _ => {}
-                        }
-                    } else if in_sequence {
-                        match element_name.as_str() {
-                            "Id" => {
-                                if let Some(ref mut seq) = current_sequence {
-                                    seq.id = Uuid::parse_str(&text_buffer)?;
-                                }
-                            }
-                            "TrackId" => {
-                                if let Some(ref mut seq) = current_sequence {
-                                    seq.track_id = Uuid::parse_str(&text_buffer)?;
-                                }
-                            }
-                            "MainImageSequence" | "MainAudioSequence" | "MarkerSequence" => {
-                                if let (Some(seq), Some(ref mut seg)) =
-                                    (current_sequence.take(), current_segment.as_mut())
-                                {
-                                    seg.add_sequence(seq);
-                                }
-                                in_sequence = false;
-                            }
-                            _ => {}
-                        }
-                    } else if in_segment {
-                        match element_name.as_str() {
-                            "Id" => {
-                                if let Some(ref mut seg) = current_segment {
-                                    seg.id = Uuid::parse_str(&text_buffer)?;
-                                }
-                            }
-                            "Annotation" => {
-                                if let Some(ref mut seg) = current_segment {
-                                    seg.set_annotation(text_buffer.clone());
-                                }
-                            }
-                            "Segment" => {
-                                if let Some(seg) = current_segment.take() {
-                                    segments.push(seg);
-                                }
-                                in_segment = false;
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        // Top-level elements
-                        match element_name.as_str() {
-                            "Id" => id = Some(Uuid::parse_str(&text_buffer)?),
-                            "Annotation" => annotation = Some(text_buffer.clone()),
-                            "IssueDate" => {
-                                issue_date = Some(
-                                    DateTime::parse_from_rfc3339(&text_buffer)
-                                        .map_err(|e| {
-                                            ImfError::InvalidStructure(format!(
-                                                "Invalid IssueDate: {e}"
-                                            ))
-                                        })?
-                                        .with_timezone(&Utc),
-                                );
-                            }
-                            "Issuer" => issuer = Some(text_buffer.clone()),
-                            "Creator" => creator = Some(text_buffer.clone()),
-                            "ContentOriginator" => content_originator = Some(text_buffer.clone()),
-                            "ContentTitle" => content_title = Some(text_buffer.clone()),
-                            "ContentKind" => content_kind = Some(text_buffer.clone()),
-                            "EditRate" => edit_rate = Some(EditRate::from_str(&text_buffer)?),
-                            _ => {}
-                        }
-                    }
-
-                    text_buffer.clear();
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => return Err(ImfError::XmlError(format!("XML parse error: {e}"))),
                 _ => {}
             }
-            buf.clear();
-        }
+            Ok(())
+        })?;
 
-        // Build CPL
-        let id = id.ok_or_else(|| ImfError::MissingElement("Id".to_string()))?;
-        let content_title =
-            content_title.ok_or_else(|| ImfError::MissingElement("ContentTitle".to_string()))?;
-        let edit_rate =
-            edit_rate.ok_or_else(|| ImfError::MissingElement("EditRate".to_string()))?;
-
-        let mut cpl = CompositionPlaylist::new(id, content_title, edit_rate);
-        cpl.annotation = annotation;
-        cpl.issue_date = issue_date.unwrap_or_else(Utc::now);
-        cpl.issuer = issuer;
-        cpl.creator = creator;
-        cpl.content_originator = content_originator;
-        cpl.content_kind = content_kind.unwrap_or_else(|| "feature".to_string());
-        cpl.segments = segments;
-
-        Ok(cpl)
-    }
-
-    fn build_resource(data: &HashMap<String, String>) -> ImfResult<Resource> {
-        let id = data
-            .get("Id")
-            .ok_or_else(|| ImfError::MissingElement("Resource Id".to_string()))?;
-        let id = Uuid::parse_str(id)?;
-
-        let edit_rate = data
-            .get("EditRate")
-            .ok_or_else(|| ImfError::MissingElement("Resource EditRate".to_string()))?;
-        let edit_rate = EditRate::from_str(edit_rate)?;
-
-        let intrinsic_duration = data
-            .get("IntrinsicDuration")
-            .ok_or_else(|| ImfError::MissingElement("IntrinsicDuration".to_string()))?;
-        let intrinsic_duration: u64 = intrinsic_duration
-            .parse()
-            .map_err(|_| ImfError::InvalidStructure("Invalid IntrinsicDuration".to_string()))?;
-
-        let entry_point = data.get("EntryPoint").and_then(|s| s.parse().ok());
-        let source_duration = data.get("SourceDuration").and_then(|s| s.parse().ok());
-
-        let repeat_count = data
-            .get("RepeatCount")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
-
-        let track_file_id = data
-            .get("TrackFileId")
-            .ok_or_else(|| ImfError::MissingElement("TrackFileId".to_string()))?;
-        let track_file_id = Uuid::parse_str(track_file_id)?;
-
-        Ok(Resource::new(
+        let id = need(id, "Id")?;
+        let content_title = need(content_title, "ContentTitle")?;
+        let edit_rate = need(edit_rate, "EditRate")?;
+        Ok(CompositionPlaylist {
             id,
+            annotation,
+            issue_date: issue_date.unwrap_or_else(Utc::now),
+            issuer,
+            creator,
+            content_originator,
+            content_title,
+            content_kind: content_kind.unwrap_or_else(|| "feature".to_string()),
+            content_version_id: None,
             edit_rate,
-            intrinsic_duration,
-            entry_point,
-            source_duration,
-            repeat_count,
-            track_file_id,
-        ))
+            total_runtime: None,
+            segments,
+            composition_timecode: None,
+            locale_list: Vec::new(),
+            extension_properties: HashMap::new(),
+        })
     }
 }
 

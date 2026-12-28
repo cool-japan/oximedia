@@ -139,6 +139,7 @@ pub mod track_file;
 mod validator;
 pub mod versioning;
 pub mod xml_util;
+mod xml_walk;
 
 use oximedia_core::error::OxiError;
 use thiserror::Error;

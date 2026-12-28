@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.2] - Unreleased
 
+### Added
+
+- `oximedia-metering`: `EbuR128Meter::with_channel_weights`, `process_with` (a reading of momentary and
+  short-term loudness and of the true peak every 10 ms), `momentary_max_lufs`, `short_term_max_lufs`;
+  `TruePeakDetector::process_block`.
+- `oximedia-imf`: SHA-256 digests in packing lists, `Asset::hash_base64`; tests with a published package of
+  another maker (Netflix Photon).
+
+### Fixed
+
+- `oximedia-metering`, `EbuR128Meter`:
+  - the loudness range used 400 ms blocks instead of the 3 s windows of EBU Tech 3342: a tone switched every
+    second read 20 LU instead of less than 1;
+  - the gain of the first K-weighting stage was right at 48 kHz only (0.05 LU off at 32 kHz);
+  - above 48 kHz the low-pass of ITU-R BS.1770-6, Attachment 2, was missing;
+  - the rear channels of a 7.1 layout had the weight of the side channels (1.5 LU too loud);
+  - momentary and short-term maxima were sampled too coarsely for the cases 10 and 13 of EBU Tech 3341.
+- `oximedia-imf`: packages of other makers could not be read. `HashAlgorithm` is an element of its own and
+  hashes are Base64 (they were taken for hex); namespace prefixes, `&amp;` in texts, markers, default edit rates
+  and unknown sequences are read; the identifier of a composition was overwritten by the last identifier in the
+  file; a resource with an entry point behind its end no longer underflows. The writer follows the same schema.
+
+### Removed
+
+- `oximedia-metering`, `oximedia-timecode`: the unused dependency on `oximedia-audio`.
+
 ## [0.2.1] - 2026-08-12
 
 Theme: **the audio loudness stack is now standards-accurate and honest, and

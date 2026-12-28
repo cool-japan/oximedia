@@ -42,7 +42,7 @@
 //!
 //! # True Peak
 //!
-//! Uses 4× oversampling with a 48-tap windowed-sinc FIR (Hann window) to detect
+//! Oversamples to at least 192 kHz with a windowed-sinc FIR (24 taps per phase) to detect
 //! inter-sample peaks that would appear during DAC reconstruction.
 
 #![allow(clippy::many_single_char_names)]
@@ -74,6 +74,18 @@ const LRA_PERCENTILE_LOW: f64 = 0.10;
 /// Upper percentile (95th) used by the Loudness Range algorithm.
 const LRA_PERCENTILE_HIGH: f64 = 0.95;
 
+/// Silence that EBU Tech 3342 appends to a file, in steps of 100 ms.
+const LRA_TAIL_HOPS: usize = 15;
+
+/// Resolution of the sliding windows: 10 ms.
+const STEPS_PER_SECOND: u64 = 100;
+/// Steps between two gating blocks (100 ms).
+const STEPS_PER_HOP: u64 = 10;
+/// Steps of the momentary window (400 ms).
+const MOMENTARY_STEPS: usize = 40;
+/// Steps of the short-term window (3 s).
+const SHORT_TERM_STEPS: usize = 300;
+
 /// Reference sample rate for which table coefficients are given.
 const REF_SAMPLE_RATE: f64 = 48_000.0;
 
@@ -89,8 +101,8 @@ const K_STAGE1_A_48K: [f64; 2] = [-1.690_659_293_182_41, 0.732_480_774_215_85];
 const K_STAGE2_B_48K: [f64; 3] = [1.0, -2.0, 1.0];
 const K_STAGE2_A_48K: [f64; 2] = [-1.990_047_454_833_98, 0.990_072_250_366_21];
 
-/// True peak oversampling factor.
-const TP_OVERSAMPLE: usize = 4;
+/// Sampling rate that the true peak detector reaches at least.
+const TP_MIN_RATE: usize = 192_000;
 
 /// Half-length of the windowed-sinc upsampling FIR per sub-phase.
 const TP_FIR_HALF_LEN: usize = 12;
@@ -254,10 +266,12 @@ impl KWeightingFilter {
 
         let denom = 1.0 + k / Q + k * k;
 
-        // High-pass topology: b = [1, -2, 1] normalised by denom.
-        let b0 = 1.0 / denom;
-        let b1 = -2.0 / denom;
-        let b2 = 1.0 / denom;
+        // The table for 48 kHz has b = [1, −2, 1], a gain slightly above that of the plain bilinear
+        // transform (1/denom). Other rates get the same gain, as Table 5 of BS.1770-6 has it for 96 kHz.
+        let k48 = (PI * F0 / REF_SAMPLE_RATE).tan();
+        let b0 = (1.0 + k48 / Q + k48 * k48) / denom;
+        let b1 = -2.0 * b0;
+        let b2 = b0;
         let a1 = 2.0 * (k * k - 1.0) / denom;
         let a2 = (1.0 - k / Q + k * k) / denom;
 
@@ -265,68 +279,150 @@ impl KWeightingFilter {
     }
 }
 
+// ─── Low-pass filter for sampling rates above 48 kHz ─────────────────────────
+
+/// Low-pass filter of ITU-R BS.1770-6 Annex 1, Attachment 2 (normative): content above 24 kHz does not
+/// contribute to loudness and has to be removed before the K-weighting when the sampling rate is higher
+/// than 48 kHz.
+///
+/// At 96 kHz these are the 301 taps of Table 6, a sinc windowed with a (periodic) Blackman–Harris window.
+/// For other rates the same design is scaled to keep the cut-off frequency and the transition width.
+#[derive(Clone, Debug)]
+struct LowPass {
+    /// Tap position and value; taps that vanish are left out.
+    taps: Vec<(usize, f64)>,
+    /// The last samples, stored twice so that a window is always one slice.
+    delay: Vec<f64>,
+    length: usize,
+    write_pos: usize,
+}
+
+impl LowPass {
+    fn new(sample_rate: f64) -> Self {
+        let taps = Self::design(sample_rate);
+        let length = taps.len();
+        Self {
+            taps: taps
+                .into_iter()
+                .enumerate()
+                .filter(|(_, value)| value.abs() > 1e-15)
+                .collect(),
+            delay: vec![0.0; 2 * length],
+            length,
+            write_pos: 0,
+        }
+    }
+
+    fn design(sample_rate: f64) -> Vec<f64> {
+        const REFERENCE_RATE: f64 = 96_000.0;
+        const REFERENCE_HALF: f64 = 150.0;
+        const CUT_OFF: f64 = 24_000.0;
+        let half = (REFERENCE_HALF * sample_rate / REFERENCE_RATE).round() as usize;
+        let length = 2 * half + 1;
+        let fc = 2.0 * CUT_OFF / sample_rate;
+        (0..length)
+            .map(|n| {
+                let t = n as f64 - half as f64;
+                let sinc = if t == 0.0 {
+                    fc
+                } else {
+                    (PI * fc * t).sin() / (PI * t)
+                };
+                let x = 2.0 * PI * n as f64 / (length - 1) as f64;
+                let window = 0.358_75 - 0.488_29 * x.cos() + 0.141_28 * (2.0 * x).cos()
+                    - 0.011_68 * (3.0 * x).cos();
+                sinc * window
+            })
+            .collect()
+    }
+
+    fn process(&mut self, sample: f64) -> f64 {
+        self.delay[self.write_pos] = sample;
+        self.delay[self.write_pos + self.length] = sample;
+        self.write_pos = (self.write_pos + 1) % self.length;
+        let window = &self.delay[self.write_pos..self.write_pos + self.length];
+        self.taps.iter().map(|&(n, tap)| window[n] * tap).sum()
+    }
+
+    fn reset(&mut self) {
+        self.delay.fill(0.0);
+        self.write_pos = 0;
+    }
+}
+
 // ─── True Peak Detector ───────────────────────────────────────────────────────
 
-/// True peak detector using 4× oversampling with windowed-sinc interpolation.
+/// True peak detector: oversampling with windowed-sinc interpolation (ITU-R BS.1770-6 Annex 2).
 ///
-/// For every input sample the detector inserts three interpolated sub-samples
-/// at fractional offsets 1/4, 2/4, and 3/4 of a sample period.  The absolute
-/// maximum across all original and interpolated samples is tracked.
-///
-/// The interpolation FIR is designed using a 48-tap Hann-windowed sinc
-/// (`sinc(n/L) · hann(n, N)` where L = 4 is the oversample factor and N = 48
-/// is the filter length).
+/// The signal is oversampled to at least 192 kHz, as Annex 2 §3 asks for a result in dBTP: 4× at
+/// 48 kHz, 2× at 96 kHz, 8× at 44.1 kHz. Each interpolated value comes from 24 input samples; the
+/// Hann window is centred on the interpolated instant, so all phases have the same quality.
 pub struct TruePeakDetector {
-    /// FIR coefficients for each sub-phase (phases 1, 2, 3).
-    fir_phases: [[f64; TP_FIR_TAPS]; 3],
-    /// Circular delay buffer (stores the most recent TP_FIR_TAPS input samples).
-    delay: [f64; TP_FIR_TAPS],
-    /// Write position in the delay buffer.
-    write_pos: usize,
+    /// FIR coefficients for each interpolated phase.
+    fir_phases: Vec<[f32; TP_FIR_TAPS]>,
+    /// Largest possible gain of the interpolation for a bounded input.
+    gain_bound: f32,
+    /// The last samples of the previous block followed by the current block.
+    line: Vec<f32>,
     /// Running maximum of the absolute true peak in linear scale.
     max_peak: f64,
 }
 
 impl TruePeakDetector {
-    /// Create a new true peak detector.
-    ///
-    /// The `sample_rate` parameter is accepted for API completeness but the
-    /// oversampling FIR is dimensionless (it depends only on the oversample factor).
-    pub fn new(_sample_rate: u32) -> Self {
-        let fir_phases = Self::design_fir();
+    /// Create a new true peak detector for a sampling rate.
+    pub fn new(sample_rate: u32) -> Self {
+        let mut factor = 1usize;
+        while (sample_rate.max(8_000) as usize) * factor < TP_MIN_RATE {
+            factor *= 2;
+        }
+        let fir_phases = Self::design_fir(factor);
+        let gain_bound = fir_phases
+            .iter()
+            .map(|p| p.iter().map(|c| c.abs()).sum::<f32>())
+            .fold(1.0, f32::max);
         Self {
             fir_phases,
-            delay: [0.0; TP_FIR_TAPS],
-            write_pos: 0,
+            gain_bound,
+            line: vec![0.0; TP_FIR_TAPS - 1],
             max_peak: 0.0,
         }
     }
 
     /// Process a single f32 sample and return the current sample's true peak (linear).
     pub fn process_sample(&mut self, sample: f32) -> f64 {
-        let x = f64::from(sample);
+        self.process_block(&[sample], 0.0)
+    }
 
-        // Push sample into circular delay.
-        self.delay[self.write_pos] = x;
-        self.write_pos = (self.write_pos + 1) % TP_FIR_TAPS;
-
-        // The original sample itself.
-        let mut local_max = x.abs();
-
-        // Three interpolated sub-samples.
-        for phase_coeffs in &self.fir_phases {
-            let interpolated = self.convolve(phase_coeffs);
-            let abs_interp = interpolated.abs();
-            if abs_interp > local_max {
-                local_max = abs_interp;
+    /// Process a block of samples of one channel and return its true peak (linear).
+    ///
+    /// Interpolation is skipped where the result cannot exceed `floor`: the returned value is exact when
+    /// it is above `floor` and a lower estimate (at least the sample peak) otherwise. The overall maximum
+    /// stays exact in any case.
+    pub fn process_block(&mut self, samples: &[f32], floor: f64) -> f64 {
+        const HISTORY: usize = TP_FIR_TAPS - 1;
+        self.line.truncate(HISTORY);
+        self.line.extend_from_slice(samples);
+        // The original samples, those kept from the last block included: they lie between instants
+        // that are interpolated only now.
+        let mut peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let reach = self.line.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if f64::from(reach * self.gain_bound) > floor.min(self.max_peak) {
+            for phase in &self.fir_phases {
+                for window in self.line.windows(TP_FIR_TAPS) {
+                    let mut lanes = [0f32; 8];
+                    for (w, c) in window.chunks_exact(8).zip(phase.chunks_exact(8)) {
+                        for k in 0..8 {
+                            lanes[k] += w[k] * c[k];
+                        }
+                    }
+                    peak = peak.max(lanes.iter().sum::<f32>().abs());
+                }
             }
         }
-
-        if local_max > self.max_peak {
-            self.max_peak = local_max;
-        }
-
-        local_max
+        let keep = self.line.len() - HISTORY;
+        self.line.copy_within(keep.., 0);
+        self.max_peak = self.max_peak.max(f64::from(peak));
+        f64::from(peak)
     }
 
     /// Maximum true peak in dBTP accumulated since creation or last reset.
@@ -340,85 +436,66 @@ impl TruePeakDetector {
 
     /// Reset the detector (clears delay line and peak hold).
     pub fn reset(&mut self) {
-        self.delay = [0.0; TP_FIR_TAPS];
-        self.write_pos = 0;
+        self.line.clear();
+        self.line.resize(TP_FIR_TAPS - 1, 0.0);
         self.max_peak = 0.0;
     }
 
-    // ── FIR convolution ───────────────────────────────────────────────────────
-
-    /// Convolve the delay buffer with `coeffs`, reading oldest sample first.
-    #[inline]
-    fn convolve(&self, coeffs: &[f64; TP_FIR_TAPS]) -> f64 {
-        let mut sum = 0.0;
-        for (i, &c) in coeffs.iter().enumerate() {
-            // Oldest sample in the delay is at write_pos (the next position to overwrite).
-            let read_pos = (self.write_pos + i) % TP_FIR_TAPS;
-            sum += self.delay[read_pos] * c;
-        }
-        sum
-    }
-
-    // ── FIR design ────────────────────────────────────────────────────────────
-
-    /// Design three polyphase interpolation FIRs (one per sub-sample phase).
-    ///
-    /// Each FIR is a 48-tap Hann-windowed sinc evaluated at fractional sample
-    /// offsets p/4 (p = 1, 2, 3) relative to the nearest input sample.
-    fn design_fir() -> [[f64; TP_FIR_TAPS]; 3] {
-        let n_total = TP_FIR_TAPS as f64; // 24
-        let half = TP_FIR_HALF_LEN as f64; // 12.0
-
-        let mut phases = [[0.0f64; TP_FIR_TAPS]; 3];
-
-        for (phase_idx, phase_coeffs) in phases.iter_mut().enumerate() {
-            let offset = (phase_idx + 1) as f64 / TP_OVERSAMPLE as f64; // 0.25, 0.50, 0.75
-
-            let mut sum = 0.0;
-            for (tap, coeff) in phase_coeffs.iter_mut().enumerate() {
-                // `t` is the sample index relative to the centre of the FIR.
-                let t = tap as f64 - half + offset;
-
-                // Hann window.
-                let window_idx = tap as f64 / (n_total - 1.0);
-                let hann = 0.5 * (1.0 - (2.0 * PI * window_idx).cos());
-
-                // Sinc function (normalised).
-                let sinc = if t.abs() < 1e-12 {
-                    1.0
-                } else {
-                    (PI * t).sin() / (PI * t)
-                };
-
-                *coeff = sinc * hann;
-                sum += *coeff;
-            }
-
-            // Normalise so DC gain = 1.
-            if sum.abs() > 1e-12 {
-                for c in phase_coeffs.iter_mut() {
-                    *c /= sum;
+    /// Design the interpolation FIRs for the instants between two samples.
+    fn design_fir(factor: usize) -> Vec<[f32; TP_FIR_TAPS]> {
+        let half = TP_FIR_HALF_LEN as f64;
+        (1..factor)
+            .map(|phase| {
+                let offset = phase as f64 / factor as f64;
+                let mut taps = [0f64; TP_FIR_TAPS];
+                for (n, tap) in taps.iter_mut().enumerate() {
+                    // Distance of the input sample from the interpolated instant.
+                    let t = n as f64 - (half - 1.0) - offset;
+                    let sinc = if t.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        (PI * t).sin() / (PI * t)
+                    };
+                    *tap = sinc * 0.5 * (1.0 + (PI * t / half).cos());
                 }
-            }
-        }
-
-        phases
+                let sum: f64 = taps.iter().sum();
+                taps.map(|v| (v / sum) as f32)
+            })
+            .collect()
     }
 }
 
 // ─── EBU R128 Meter ──────────────────────────────────────────────────────────
 
-/// EBU R128 / ITU-R BS.1770-4 integrated loudness meter.
+/// What the meter reads at the end of each 100 ms of the signal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HopReading {
+    /// Position of the end of this reading, in sample frames from the start.
+    pub end_frame: u64,
+    /// Largest momentary loudness (400 ms) reached in these 100 ms, in LUFS.
+    pub momentary_lufs: f64,
+    /// Largest short-term loudness (3 s) reached in these 100 ms, in LUFS.
+    pub short_term_lufs: f64,
+    /// True peak (linear) of these 100 ms over all channels: exact above the floor given to
+    /// [`EbuR128Meter::process_with`], at least the sample peak below it.
+    pub true_peak: f64,
+    /// Channel of that peak.
+    pub peak_channel: usize,
+}
+
+/// EBU R128 / ITU-R BS.1770-6 integrated loudness meter.
 ///
 /// Processes interleaved f32 audio and provides:
 ///
-/// | Measurement          | Window      | Notes                                 |
-/// |----------------------|-------------|---------------------------------------|
-/// | Momentary loudness   | 400 ms      | Updated every 100 ms (75 % overlap)   |
-/// | Short-term loudness  | 3 000 ms    | Updated every 100 ms (75 % overlap)   |
-/// | Integrated loudness  | Full file   | Two-stage gating per ITU-R BS.1771    |
-/// | Loudness range (LRA) | Full file   | 10th–95th percentile difference       |
-/// | True peak            | Per-sample  | 4× oversampled                        |
+/// | Measurement          | Window      | Notes                                          |
+/// |----------------------|-------------|------------------------------------------------|
+/// | Momentary loudness   | 400 ms      | Sliding by 10 ms (EBU Tech 3341, cases 13, 14)  |
+/// | Short-term loudness  | 3 000 ms    | Sliding by 10 ms (EBU Tech 3341, cases 10, 11)  |
+/// | Integrated loudness  | Full file   | 400 ms blocks every 100 ms, two-stage gating   |
+/// | Loudness range (LRA) | Full file   | 3 s windows every 100 ms (EBU Tech 3342)       |
+/// | True peak            | Per-sample  | Oversampled to at least 192 kHz                |
+///
+/// Memory grows by 16 bytes for each 100 ms of the programme (0.6 MB per hour).
 ///
 /// # Example
 ///
@@ -446,102 +523,87 @@ pub struct EbuR128Meter {
     sample_rate: u32,
     channels: u32,
 
+    /// Low-pass filters in front of the K-weighting, only for rates above 48 kHz.
+    low_pass: Vec<LowPass>,
     /// One K-weighting filter per channel.
     k_filters: Vec<KWeightingFilter>,
 
-    /// Weighted K-filtered energy accumulated over the current 100 ms hop.
-    ///
-    /// This is `Σ_frames Σ_ch G_ch · y_ch[n]²` — already summed across channels
-    /// per ITU-R BS.1770-4 §2, so dividing it by the hop length yields
-    /// `Σ_ch G_ch · z_ch` directly.
-    hop_energy: f64,
-    /// Count of samples accumulated in the current hop.
-    hop_count: usize,
-    /// Size of a 100 ms hop in samples.
-    hop_size: usize,
+    /// Sample frames processed so far.
+    frames: u64,
+    /// Number of the 10 ms step being filled.
+    step: u64,
+    /// `Σ_frames Σ_ch G_ch · y_ch[n]²` of that step: summed across channels, not averaged
+    /// (ITU-R BS.1770 equation 2).
+    step_energy: f64,
+    /// Energy and length in frames of the last 300 complete steps (3 s).
+    steps: VecDeque<(f64, u32)>,
 
-    /// Per-channel ring buffer holding squared-weighted samples for the 400 ms
-    /// momentary window (4 hops × hop_size).
-    momentary_buf: VecDeque<f64>,
-    /// Per-channel ring buffer for the 3 000 ms short-term window (30 hops × hop_size).
-    short_term_buf: VecDeque<f64>,
-
-    /// Running sum of squared-weighted samples in the 400 ms window.
-    momentary_sum: f64,
-    /// Running sum for the 3 000 ms window.
-    short_term_sum: f64,
-    /// Capacity of the momentary window in hop blocks.
-    momentary_cap_hops: usize,
-    /// Capacity of the short-term window in hop blocks.
-    short_term_cap_hops: usize,
-
-    /// Cached momentary loudness in LUFS.
     momentary_lufs: f64,
-    /// Maximum momentary loudness seen.
     momentary_max: f64,
-    /// Cached short-term loudness in LUFS.
     short_term_lufs: f64,
-    /// Maximum short-term loudness seen.
     short_term_max: f64,
+    /// The largest readings since the last whole 100 ms.
+    hop_momentary: f64,
+    hop_short_term: f64,
 
-    /// All 400 ms gating blocks with their loudness values (LUFS) and mean power.
-    gating_blocks: Vec<(f64, f64)>,
-    /// Per-hop power values used to assemble 400 ms gating blocks (4 hops = 1 block).
-    hop_powers: VecDeque<f64>,
+    /// Mean power of each 400 ms gating block.
+    gating_blocks: Vec<f64>,
+    /// Mean power of each 3 s window, every 100 ms, for the loudness range.
+    short_term_blocks: Vec<f64>,
 
-    /// True peak detectors, one per channel (ITU-R BS.1770-4 §6: the reported
-    /// true peak is the maximum across all channels).
+    /// True peak detectors, one per channel.
     tp_detectors: Vec<TruePeakDetector>,
+    /// Samples of one channel, reused.
+    scratch: Vec<f32>,
 
-    /// Channel weighting factors per ITU-R BS.1770-4 Table 2.
+    /// Channel weighting factors.
     channel_weights: Vec<f64>,
 }
 
 impl EbuR128Meter {
-    /// Create a new EBU R128 meter.
+    /// Create a new EBU R128 meter with the usual weights for the channel count.
     ///
     /// # Arguments
     ///
     /// * `sample_rate` – Sample rate in Hz (e.g. 44100, 48000)
     /// * `channels`    – Number of interleaved audio channels (1 = mono, 2 = stereo, …)
+    ///
+    /// The channel count alone does not say where the channels are. When the layout is known, give
+    /// the weights with [`Self::with_channel_weights`].
     pub fn new(sample_rate: u32, channels: u32) -> Self {
-        let channels_usize = channels as usize;
+        Self::with_channel_weights(sample_rate, Self::channel_weights(channels as usize))
+    }
 
-        let k_filters = (0..channels_usize)
-            .map(|_| KWeightingFilter::new(sample_rate))
-            .collect();
-
-        // 100 ms hop in samples.
-        let hop_size = (u64::from(sample_rate) * 100 / 1000) as usize;
-
-        // Window capacities in hops (not samples).
-        let momentary_cap_hops = 4; // 4 × 100 ms = 400 ms
-        let short_term_cap_hops = 30; // 30 × 100 ms = 3 000 ms
-
-        let channel_weights = Self::channel_weights(channels_usize);
-
+    /// Create a meter with one weight per channel, in the order of the samples: 1.0 for front channels,
+    /// 1.41 for channels at the side (60° to 120°), 0.0 for LFE channels (ITU-R BS.1770-6 Tables 3, 7, 8).
+    pub fn with_channel_weights(sample_rate: u32, channel_weights: Vec<f64>) -> Self {
+        let channels = channel_weights.len();
+        let above = f64::from(sample_rate) > REF_SAMPLE_RATE + 0.5;
         Self {
             sample_rate,
-            channels,
-            k_filters,
-            hop_energy: 0.0,
-            hop_count: 0,
-            hop_size,
-            momentary_buf: VecDeque::new(),
-            short_term_buf: VecDeque::new(),
-            momentary_sum: 0.0,
-            short_term_sum: 0.0,
-            momentary_cap_hops,
-            short_term_cap_hops,
+            channels: channels as u32,
+            low_pass: (0..if above { channels } else { 0 })
+                .map(|_| LowPass::new(f64::from(sample_rate)))
+                .collect(),
+            k_filters: (0..channels)
+                .map(|_| KWeightingFilter::new(sample_rate))
+                .collect(),
+            frames: 0,
+            step: 0,
+            step_energy: 0.0,
+            steps: VecDeque::with_capacity(SHORT_TERM_STEPS + 1),
             momentary_lufs: f64::NEG_INFINITY,
             momentary_max: f64::NEG_INFINITY,
             short_term_lufs: f64::NEG_INFINITY,
             short_term_max: f64::NEG_INFINITY,
+            hop_momentary: f64::NEG_INFINITY,
+            hop_short_term: f64::NEG_INFINITY,
             gating_blocks: Vec::new(),
-            hop_powers: VecDeque::new(),
-            tp_detectors: (0..channels_usize.max(1))
+            short_term_blocks: Vec::new(),
+            tp_detectors: (0..channels)
                 .map(|_| TruePeakDetector::new(sample_rate))
                 .collect(),
+            scratch: Vec::new(),
             channel_weights,
         }
     }
@@ -553,98 +615,112 @@ impl EbuR128Meter {
     /// Samples must be in the range [−1.0, 1.0].  The slice length must be a
     /// multiple of `channels`; any trailing incomplete frame is silently ignored.
     pub fn process(&mut self, samples: &[f32]) {
+        self.process_with(samples, f64::INFINITY, |_| {});
+    }
+
+    /// Like [`Self::process`], and hands out what the meter reads after each 100 ms.
+    ///
+    /// `peak_floor` (linear) is the level above which the true peak of each reading has to be exact.
+    pub fn process_with(
+        &mut self,
+        samples: &[f32],
+        peak_floor: f64,
+        mut on_hop: impl FnMut(HopReading),
+    ) {
         let channels = self.channels as usize;
-        let frames = samples.len() / channels;
-
-        for frame in 0..frames {
-            let base = frame * channels;
-
-            // K-weight each channel, accumulate the *weighted sum* of squared
-            // samples across channels (ITU-R BS.1770-4 §2 — a sum, not a mean),
-            // and run the oversampled true-peak detector on every channel.
-            let mut frame_energy = 0.0;
+        if channels == 0 {
+            return;
+        }
+        let mut rest = &samples[..samples.len() / channels * channels];
+        let mut peak = (0f64, 0usize);
+        while !rest.is_empty() {
+            // Up to the end of the current 10 ms. The ends lie on a grid without rounding drift.
+            let end = (self.step + 1) * u64::from(self.sample_rate) / STEPS_PER_SECOND;
+            let count = (end.saturating_sub(self.frames) as usize).min(rest.len() / channels);
+            let (now, later) = rest.split_at(count * channels);
+            rest = later;
             for ch in 0..channels {
-                let raw = samples[base + ch];
-                let s = f64::from(raw);
-                let kw = self.k_filters[ch].process(s);
-                frame_energy += kw * kw * self.channel_weights[ch];
-                if let Some(detector) = self.tp_detectors.get_mut(ch) {
-                    detector.process_sample(raw);
+                self.scratch.clear();
+                self.scratch
+                    .extend(now.iter().skip(ch).step_by(channels).copied());
+                let weight = self.channel_weights[ch];
+                if weight != 0.0 {
+                    let filter = &mut self.k_filters[ch];
+                    let mut energy = 0.0;
+                    if let Some(low_pass) = self.low_pass.get_mut(ch) {
+                        for &s in &self.scratch {
+                            let y = filter.process(low_pass.process(f64::from(s)));
+                            energy += y * y;
+                        }
+                    } else {
+                        for &s in &self.scratch {
+                            let y = filter.process(f64::from(s));
+                            energy += y * y;
+                        }
+                    }
+                    self.step_energy += weight * energy;
+                }
+                let p = self.tp_detectors[ch].process_block(&self.scratch, peak_floor);
+                if p > peak.0 {
+                    peak = (p, ch);
                 }
             }
-            self.hop_energy += frame_energy;
-
-            self.hop_count += 1;
-
-            if self.hop_count >= self.hop_size {
-                self.complete_hop();
+            self.frames += count as u64;
+            if self.frames >= end && self.complete_step() {
+                on_hop(HopReading {
+                    end_frame: self.frames,
+                    momentary_lufs: self.hop_momentary,
+                    short_term_lufs: self.hop_short_term,
+                    true_peak: peak.0,
+                    peak_channel: peak.1,
+                });
+                peak = (0.0, 0);
+                self.hop_momentary = f64::NEG_INFINITY;
+                self.hop_short_term = f64::NEG_INFINITY;
             }
         }
     }
 
-    /// Complete the current 100 ms hop, updating all windows.
-    fn complete_hop(&mut self) {
-        let n = self.hop_count;
-        if n == 0 {
-            return;
+    /// Complete the current 10 ms and update all windows. True at the end of a whole 100 ms.
+    fn complete_step(&mut self) -> bool {
+        let start = self.step * u64::from(self.sample_rate) / STEPS_PER_SECOND;
+        self.steps
+            .push_back((self.step_energy, (self.frames - start) as u32));
+        if self.steps.len() > SHORT_TERM_STEPS {
+            self.steps.pop_front();
         }
+        self.step_energy = 0.0;
+        self.step += 1;
+        let hop = self.step.is_multiple_of(STEPS_PER_HOP);
 
-        // Loudness power for this hop: `Σ_ch G_ch · z_ch`, where `z_ch` is the
-        // per-channel mean square of the K-weighted signal.
-        //
-        // ITU-R BS.1770-4 §2 sums the weighted channel powers; it does **not**
-        // average them. Dividing by the channel count (or by the sum of the
-        // channel weights, as an earlier revision did) makes dual-mono stereo
-        // read 3.01 LU too low. Only the time average over the hop is taken.
-        let hop_power = self.hop_energy / n as f64;
-
-        // ── Momentary window (4 hops) ─────────────────────────────────────────
-        self.momentary_buf.push_back(hop_power);
-        self.momentary_sum += hop_power;
-        if self.momentary_buf.len() > self.momentary_cap_hops {
-            let removed = self.momentary_buf.pop_front().unwrap_or(0.0);
-            self.momentary_sum -= removed;
-        }
-
-        if self.momentary_buf.len() == self.momentary_cap_hops {
-            let mean = self.momentary_sum / self.momentary_cap_hops as f64;
-            self.momentary_lufs = Self::power_to_lufs(mean);
-            if self.momentary_lufs > self.momentary_max {
-                self.momentary_max = self.momentary_lufs;
+        // The sums are taken anew each time: no error piles up over hours.
+        if let Some(power) = self.window_power(MOMENTARY_STEPS) {
+            self.momentary_lufs = Self::power_to_lufs(power);
+            self.momentary_max = self.momentary_max.max(self.momentary_lufs);
+            self.hop_momentary = self.hop_momentary.max(self.momentary_lufs);
+            if hop {
+                self.gating_blocks.push(power);
             }
         }
-
-        // ── Short-term window (30 hops) ───────────────────────────────────────
-        self.short_term_buf.push_back(hop_power);
-        self.short_term_sum += hop_power;
-        if self.short_term_buf.len() > self.short_term_cap_hops {
-            let removed = self.short_term_buf.pop_front().unwrap_or(0.0);
-            self.short_term_sum -= removed;
-        }
-
-        if self.short_term_buf.len() == self.short_term_cap_hops {
-            let mean = self.short_term_sum / self.short_term_cap_hops as f64;
-            self.short_term_lufs = Self::power_to_lufs(mean);
-            if self.short_term_lufs > self.short_term_max {
-                self.short_term_max = self.short_term_lufs;
+        if let Some(power) = self.window_power(SHORT_TERM_STEPS) {
+            self.short_term_lufs = Self::power_to_lufs(power);
+            self.short_term_max = self.short_term_max.max(self.short_term_lufs);
+            self.hop_short_term = self.hop_short_term.max(self.short_term_lufs);
+            if hop {
+                self.short_term_blocks.push(power);
             }
         }
+        hop
+    }
 
-        // ── Gating blocks (every 4 hops = 400 ms) ────────────────────────────
-        self.hop_powers.push_back(hop_power);
-        if self.hop_powers.len() > self.momentary_cap_hops {
-            self.hop_powers.pop_front();
-        }
-        if self.hop_powers.len() == self.momentary_cap_hops {
-            let block_mean: f64 =
-                self.hop_powers.iter().sum::<f64>() / self.momentary_cap_hops as f64;
-            let block_lufs = Self::power_to_lufs(block_mean);
-            self.gating_blocks.push((block_lufs, block_mean));
-        }
-
-        // Reset hop accumulator.
-        self.hop_energy = 0.0;
-        self.hop_count = 0;
+    /// Mean power of the last `count` steps, once there are so many.
+    fn window_power(&self, count: usize) -> Option<f64> {
+        let first = self.steps.len().checked_sub(count)?;
+        let (energy, frames) = self
+            .steps
+            .range(first..)
+            .fold((0.0, 0u64), |(e, n), s| (e + s.0, n + u64::from(s.1)));
+        Some(energy / frames.max(1) as f64)
     }
 
     // ── Loudness accessors ────────────────────────────────────────────────────
@@ -663,101 +739,77 @@ impl EbuR128Meter {
         self.short_term_lufs
     }
 
-    /// Integrated loudness in LUFS using the ITU-R BS.1771 two-stage gating algorithm.
+    /// Maximum momentary loudness since the start or the last reset, in LUFS.
+    pub fn momentary_max_lufs(&self) -> f64 {
+        self.momentary_max
+    }
+
+    /// Maximum short-term loudness since the start or the last reset, in LUFS.
+    pub fn short_term_max_lufs(&self) -> f64 {
+        self.short_term_max
+    }
+
+    /// Integrated loudness in LUFS (ITU-R BS.1770-6 Annex 1, equation 7).
     ///
-    /// Stage 1 – Absolute gate: exclude blocks below −70 LUFS.
-    /// Stage 2 – Relative gate: exclude blocks more than 10 LU below the
+    /// Stage 1 – Absolute gate: exclude blocks at or below −70 LUFS.
+    /// Stage 2 – Relative gate: exclude blocks 10 LU or more below the
     ///           absolute-gated mean.
     ///
     /// Returns `f64::NEG_INFINITY` if no blocks survive gating.
     pub fn integrated_lufs(&self) -> f64 {
-        // Stage 1: absolute gate.
-        let abs_gated: Vec<(f64, f64)> = self
-            .gating_blocks
-            .iter()
-            .copied()
-            .filter(|&(lufs, _)| lufs >= ABSOLUTE_GATE)
-            .collect();
-
-        if abs_gated.is_empty() {
+        let absolute = Self::lufs_to_power(ABSOLUTE_GATE);
+        let mean_above = |gate: f64| -> Option<f64> {
+            let (sum, count) = self
+                .gating_blocks
+                .iter()
+                .filter(|p| **p > gate)
+                .fold((0.0, 0u64), |(s, n), p| (s + p, n + 1));
+            (count > 0).then(|| sum / count as f64)
+        };
+        let Some(first) = mean_above(absolute) else {
             return f64::NEG_INFINITY;
-        }
-
-        let abs_mean: f64 = abs_gated.iter().map(|&(_, p)| p).sum::<f64>() / abs_gated.len() as f64;
-        let abs_lufs = Self::power_to_lufs(abs_mean);
-
-        // Stage 2: relative gate (absolute-gated mean − 10 LU).
-        let rel_gate = abs_lufs + RELATIVE_GATE_OFFSET;
-        let rel_gated: Vec<f64> = abs_gated
-            .iter()
-            .filter(|&&(lufs, _)| lufs >= rel_gate)
-            .map(|&(_, p)| p)
-            .collect();
-
-        if rel_gated.is_empty() {
-            return f64::NEG_INFINITY;
-        }
-
-        let rel_mean: f64 = rel_gated.iter().sum::<f64>() / rel_gated.len() as f64;
-        Self::power_to_lufs(rel_mean)
+        };
+        let relative = first * 10f64.powf(RELATIVE_GATE_OFFSET / 10.0);
+        mean_above(relative.max(absolute)).map_or(f64::NEG_INFINITY, Self::power_to_lufs)
     }
 
     /// Loudness range (LRA) in LU, per EBU Tech 3342 §3.1.
     ///
-    /// The algorithm applies a *cascaded* gating scheme to the distribution of
-    /// gating-block loudness values, then reports the spread between the 10th
-    /// and 95th percentiles of what remains:
+    /// The distribution is that of the **3 s** short-term loudness, taken every 100 ms, not that of
+    /// the 400 ms gating blocks. It goes through a cascaded gate:
     ///
-    /// 1. **Absolute gate** – discard blocks below −70 LUFS (`ABSOLUTE_GATE`).
-    /// 2. **Relative gate** – compute the mean power of the absolute-gated
-    ///    blocks, convert to LUFS, and discard blocks more than 20 LU below
-    ///    that mean (`LRA_RELATIVE_GATE_OFFSET`). This relative-gate offset
-    ///    is intentionally wider than the −10 LU offset used by
-    ///    [`Self::integrated_lufs`] — it exists so that quiet
-    ///    background/atmosphere sections do not inflate the reported range.
-    /// 3. **Percentile range** – sort the doubly-gated loudness values and
-    ///    return `p95 − p10`.
+    /// 1. **Absolute gate** – discard windows below −70 LUFS (`ABSOLUTE_GATE`).
+    /// 2. **Relative gate** – discard windows more than 20 LU below the mean power of the rest
+    ///    (`LRA_RELATIVE_GATE_OFFSET`), so that background noise does not widen the range.
+    /// 3. **Percentile range** – `p95 − p10` of what remains.
     ///
-    /// Returns `0.0` if fewer than two blocks survive gating (there is no
+    /// As Tech 3342 §5 asks for files, the signal is taken to be followed by 1.5 s of silence.
+    ///
+    /// Returns `0.0` if fewer than two windows survive gating (there is no
     /// meaningful range to report).
     pub fn loudness_range_lu(&self) -> f64 {
-        // Stage 1: absolute gate.
-        let abs_gated: Vec<(f64, f64)> = self
-            .gating_blocks
-            .iter()
-            .copied()
-            .filter(|&(lufs, _)| lufs >= ABSOLUTE_GATE && lufs.is_finite())
-            .collect();
-
-        if abs_gated.len() < 2 {
+        let absolute = Self::lufs_to_power(ABSOLUTE_GATE);
+        let mut powers = self.short_term_blocks.clone();
+        if !powers.is_empty() {
+            for hops in 1..=LRA_TAIL_HOPS {
+                let first = hops * STEPS_PER_HOP as usize;
+                let energy: f64 = self.steps.iter().skip(first).map(|s| s.0).sum();
+                powers.push(energy / (3.0 * f64::from(self.sample_rate)));
+            }
+        }
+        powers.retain(|p| *p >= absolute);
+        if powers.len() < 2 {
             return 0.0;
         }
-
-        let abs_mean: f64 = abs_gated.iter().map(|&(_, p)| p).sum::<f64>() / abs_gated.len() as f64;
-        let abs_lufs = Self::power_to_lufs(abs_mean);
-
-        // Stage 2: relative gate, −20 LU below the absolute-gated mean.
-        let rel_gate = abs_lufs + LRA_RELATIVE_GATE_OFFSET;
-        let mut rel_gated: Vec<f64> = abs_gated
-            .iter()
-            .filter(|&&(lufs, _)| lufs >= rel_gate)
-            .map(|&(lufs, _)| lufs)
-            .collect();
-
-        if rel_gated.len() < 2 {
+        let mean = powers.iter().sum::<f64>() / powers.len() as f64;
+        let relative = mean * 10f64.powf(LRA_RELATIVE_GATE_OFFSET / 10.0);
+        powers.retain(|p| *p >= relative);
+        if powers.len() < 2 {
             return 0.0;
         }
-
-        // Stage 3: percentile range of the doubly-gated distribution.
-        rel_gated.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let n = rel_gated.len();
-
-        let idx10 = (((n - 1) as f64) * LRA_PERCENTILE_LOW).round() as usize;
-        let idx95 = (((n - 1) as f64) * LRA_PERCENTILE_HIGH).round() as usize;
-        let idx10 = idx10.min(n - 1);
-        let idx95 = idx95.min(n - 1);
-
-        rel_gated[idx95] - rel_gated[idx10]
+        powers.sort_by(f64::total_cmp);
+        let at = |share: f64| powers[((powers.len() - 1) as f64 * share).round() as usize];
+        Self::power_to_lufs(at(LRA_PERCENTILE_HIGH)) - Self::power_to_lufs(at(LRA_PERCENTILE_LOW))
     }
 
     /// Maximum true peak in dBTP across **all** channels, detected since
@@ -780,26 +832,20 @@ impl EbuR128Meter {
             .collect()
     }
 
+    /// Get the sample rate this meter was configured for.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Get the channel count this meter was configured for.
+    pub fn channels(&self) -> u32 {
+        self.channels
+    }
+
     /// Reset all measurements.
     pub fn reset(&mut self) {
-        for f in &mut self.k_filters {
-            f.reset();
-        }
-        self.hop_energy = 0.0;
-        self.hop_count = 0;
-        self.momentary_buf.clear();
-        self.short_term_buf.clear();
-        self.momentary_sum = 0.0;
-        self.short_term_sum = 0.0;
-        self.momentary_lufs = f64::NEG_INFINITY;
-        self.momentary_max = f64::NEG_INFINITY;
-        self.short_term_lufs = f64::NEG_INFINITY;
-        self.short_term_max = f64::NEG_INFINITY;
-        self.gating_blocks.clear();
-        self.hop_powers.clear();
-        for detector in &mut self.tp_detectors {
-            detector.reset();
-        }
+        *self =
+            Self::with_channel_weights(self.sample_rate, std::mem::take(&mut self.channel_weights));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -817,16 +863,21 @@ impl EbuR128Meter {
         }
     }
 
-    /// Return ITU-R BS.1770-4 channel weights for a given channel count.
+    fn lufs_to_power(lufs: f64) -> f64 {
+        10f64.powf((lufs + 0.691) / 10.0)
+    }
+
+    /// Return the channel weights usual for a channel count, for files in the common channel order.
     ///
-    /// Standard weight table (Table 2):
+    /// | Format | L   | R   | C   | LFE | rear L | rear R | side L | side R |
+    /// |--------|-----|-----|-----|-----|--------|--------|--------|--------|
+    /// | Mono   | 1.0 |     |     |     |        |        |        |        |
+    /// | Stereo | 1.0 | 1.0 |     |     |        |        |        |        |
+    /// | 5.1    | 1.0 | 1.0 | 1.0 | 0.0 | 1.41   | 1.41   |        |        |
+    /// | 7.1    | 1.0 | 1.0 | 1.0 | 0.0 | 1.0    | 1.0    | 1.41   | 1.41   |
     ///
-    /// | Format | L   | R   | C   | LFE | Ls  | Rs  | Lss | Rss |
-    /// |--------|-----|-----|-----|-----|-----|-----|-----|-----|
-    /// | Mono   | 1.0 |     |     |     |     |     |     |     |
-    /// | Stereo | 1.0 | 1.0 |     |     |     |     |     |     |
-    /// | 5.1    | 1.0 | 1.0 | 1.0 | 0.0 |1.41 |1.41 |     |     |
-    /// | 7.1    | 1.0 | 1.0 | 1.0 | 0.0 |1.41 |1.41 |1.41 |1.41 |
+    /// In 5.1 the surround channels stand at ±110°, in 7.1 the rear ones at ±135°, where
+    /// ITU-R BS.1770-6 Table 8 gives a weight of 1.0.
     fn channel_weights(channels: usize) -> Vec<f64> {
         match channels {
             1 => vec![1.0],
@@ -836,19 +887,9 @@ impl EbuR128Meter {
             5 => vec![1.0, 1.0, 1.0, 1.41, 1.41],
             6 => vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41],
             7 => vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41, 1.41],
-            8 => vec![1.0, 1.0, 1.0, 0.0, 1.41, 1.41, 1.41, 1.41],
+            8 => vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.41, 1.41],
             _ => vec![1.0; channels],
         }
-    }
-
-    /// Return the sample rate.
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    /// Return the channel count.
-    pub fn channels(&self) -> u32 {
-        self.channels
     }
 }
 

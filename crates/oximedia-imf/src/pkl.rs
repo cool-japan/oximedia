@@ -3,10 +3,11 @@
 //! The PKL provides a complete inventory of all assets in an IMF package,
 //! including their checksums for integrity verification.
 
+use crate::xml_walk::{parse_date, parse_number, parse_uuid, walk, Step};
 use crate::{ImfError, ImfResult};
 use chrono::{DateTime, Utc};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::Writer;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -19,6 +20,8 @@ pub enum HashAlgorithm {
     Sha1,
     /// MD5 (128-bit)
     Md5,
+    /// SHA-256 (256-bit)
+    Sha256,
 }
 
 impl HashAlgorithm {
@@ -27,14 +30,52 @@ impl HashAlgorithm {
         match self {
             Self::Sha1 => "SHA-1",
             Self::Md5 => "MD5",
+            Self::Sha256 => "SHA-256",
         }
+    }
+
+    /// Identifier for the `HashAlgorithm` element of a packing list (XML Signature `DigestMethod`).
+    pub fn uri(&self) -> &'static str {
+        match self {
+            Self::Sha1 => "http://www.w3.org/2000/09/xmldsig#sha1",
+            Self::Md5 => "http://www.w3.org/2001/04/xmldsig-more#md5",
+            Self::Sha256 => "http://www.w3.org/2001/04/xmlenc#sha256",
+        }
+    }
+
+    /// Length of the digest in bytes.
+    pub fn digest_len(&self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Md5 => 16,
+            Self::Sha256 => 32,
+        }
+    }
+
+    /// Bring a hash value to lower-case hexadecimal digits, the form used throughout this crate.
+    ///
+    /// Packing lists carry the digest as Base64 (`xs:base64Binary`); hexadecimal digits are taken too.
+    /// `None` if the text is neither or has the wrong length for the algorithm.
+    pub fn normalize(&self, value: &str) -> Option<String> {
+        use base64::Engine as _;
+        let value: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+        if value.len() == 2 * self.digest_len() && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(value.to_ascii_lowercase());
+        }
+        let digest = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .ok()?;
+        (digest.len() == self.digest_len()).then(|| hex::encode(digest))
     }
 
     /// Parse algorithm from string
     pub fn from_str(s: &str) -> ImfResult<Self> {
         match s {
-            "SHA-1" | "sha1" | "SHA1" => Ok(Self::Sha1),
-            "MD5" | "md5" => Ok(Self::Md5),
+            "SHA-1" | "sha1" | "SHA1" | "http://www.w3.org/2000/09/xmldsig#sha1" => Ok(Self::Sha1),
+            "MD5" | "md5" | "http://www.w3.org/2001/04/xmldsig-more#md5" => Ok(Self::Md5),
+            "SHA-256" | "sha256" | "SHA256" | "http://www.w3.org/2001/04/xmlenc#sha256" => {
+                Ok(Self::Sha256)
+            }
             _ => Err(ImfError::InvalidStructure(format!(
                 "Unknown hash algorithm: {s}"
             ))),
@@ -43,46 +84,30 @@ impl HashAlgorithm {
 
     /// Calculate hash of a file
     pub fn hash_file(&self, path: &Path) -> ImfResult<String> {
-        use md5::Digest as Md5Digest;
-        use sha1::Sha1;
-        use std::fs::File;
-        use std::io::Read;
-
-        let mut file = File::open(path)?;
-        let mut buffer = vec![0; 8192];
-
+        fn digest<D: sha2::Digest>(path: &Path) -> ImfResult<String> {
+            use std::io::Read;
+            let mut file = std::fs::File::open(path)?;
+            let mut buffer = vec![0; 1 << 16];
+            let mut hasher = D::new();
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    return Ok(hex::encode(hasher.finalize().as_slice()));
+                }
+                hasher.update(&buffer[..count]);
+            }
+        }
         match self {
-            Self::Sha1 => {
-                let mut hasher = Sha1::new();
-                loop {
-                    let count = file.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..count]);
-                }
-                let hash = hasher.finalize();
-                Ok(hex::encode(hash))
-            }
-            Self::Md5 => {
-                let mut hasher = md5::Md5::new();
-                loop {
-                    let count = file.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..count]);
-                }
-                let hash = hasher.finalize();
-                Ok(hex::encode(hash))
-            }
+            Self::Sha1 => digest::<sha1::Sha1>(path),
+            Self::Md5 => digest::<md5::Md5>(path),
+            Self::Sha256 => digest::<sha2::Sha256>(path),
         }
     }
 
-    /// Verify hash of a file
+    /// Verify hash of a file; the expected value may be Base64 or hexadecimal
     pub fn verify_file(&self, path: &Path, expected_hash: &str) -> ImfResult<bool> {
         let actual_hash = self.hash_file(path)?;
-        Ok(actual_hash.eq_ignore_ascii_case(expected_hash))
+        Ok(self.normalize(expected_hash).as_deref() == Some(actual_hash.as_str()))
     }
 }
 
@@ -116,6 +141,20 @@ impl Asset {
             asset_type,
             original_filename: None,
         }
+    }
+
+    /// The digest in the form a packing list carries it: Base64.
+    ///
+    /// A value that is no digest of the algorithm is returned as it is.
+    pub fn hash_base64(&self) -> String {
+        use base64::Engine as _;
+        self.hash_algorithm
+            .normalize(&self.hash)
+            .and_then(|digits| hex::decode(digits).ok())
+            .map_or_else(
+                || self.hash.clone(),
+                |digest| base64::engine::general_purpose::STANDARD.encode(digest),
+            )
     }
 
     /// Create asset from file
@@ -334,171 +373,109 @@ impl PackingList {
 struct PklParser;
 
 impl PklParser {
-    #[allow(clippy::too_many_lines)]
     fn parse<R: BufRead>(reader: R) -> ImfResult<PackingList> {
-        let mut xml_reader = Reader::from_reader(reader);
-        xml_reader.config_mut().trim_text(true);
-
-        let mut buf = Vec::new();
-        #[allow(unused_assignments)]
-        let mut current_element = String::new();
-        let mut text_buffer = String::new();
-
-        // PKL fields
-        let mut id: Option<Uuid> = None;
-        let mut annotation: Option<String> = None;
-        let mut issue_date: Option<DateTime<Utc>> = None;
-        let mut issuer: Option<String> = None;
-        let mut creator: Option<String> = None;
-        let mut icon_id: Option<Uuid> = None;
-        let mut group_id: Option<Uuid> = None;
-        let mut assets: Vec<Asset> = Vec::new();
-
-        // State for parsing assets
-        let mut in_asset = false;
-        let mut current_asset_id: Option<Uuid> = None;
-        let mut current_asset_annotation: Option<String> = None;
-        let mut current_asset_hash: Option<String> = None;
-        let mut current_asset_hash_algo: Option<HashAlgorithm> = None;
-        let mut current_asset_size: Option<u64> = None;
-        let mut current_asset_type: Option<String> = None;
-        let mut current_asset_filename: Option<String> = None;
-
-        loop {
-            match xml_reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) => {
-                    current_element = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    text_buffer.clear();
-
-                    if current_element == "Asset" {
-                        in_asset = true;
-                        current_asset_id = None;
-                        current_asset_annotation = None;
-                        current_asset_hash = None;
-                        current_asset_hash_algo = None;
-                        current_asset_size = None;
-                        current_asset_type = None;
-                        current_asset_filename = None;
-                    } else if current_element == "Hash" {
-                        // Get algorithm attribute
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"algorithm" {
-                                let algo_str = std::str::from_utf8(&attr.value)
-                                    .map_err(|e| ImfError::XmlError(format!("UTF-8 error: {e}")))?;
-                                current_asset_hash_algo = Some(HashAlgorithm::from_str(algo_str)?);
-                            }
-                        }
-                    }
-                }
-                Ok(Event::Text(e)) => {
-                    text_buffer = String::from_utf8_lossy(e.as_ref()).to_string();
-                }
-                Ok(Event::End(e)) => {
-                    let element_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-
-                    if in_asset {
-                        match element_name.as_str() {
-                            "Id" => {
-                                current_asset_id = Some(Self::parse_uuid(&text_buffer)?);
-                            }
-                            "Annotation" => {
-                                current_asset_annotation = Some(text_buffer.clone());
-                            }
-                            "Hash" => {
-                                current_asset_hash = Some(text_buffer.clone());
-                            }
-                            "Size" => {
-                                current_asset_size = Some(text_buffer.parse().map_err(|_| {
-                                    ImfError::InvalidStructure("Invalid size".to_string())
-                                })?);
-                            }
-                            "Type" => {
-                                current_asset_type = Some(text_buffer.clone());
-                            }
-                            "OriginalFileName" => {
-                                current_asset_filename = Some(text_buffer.clone());
-                            }
-                            "Asset" => {
-                                // Build asset
-                                let asset_id = current_asset_id.take().ok_or_else(|| {
-                                    ImfError::MissingElement("Asset Id".to_string())
-                                })?;
-                                let hash = current_asset_hash.take().ok_or_else(|| {
-                                    ImfError::MissingElement("Asset Hash".to_string())
-                                })?;
-                                let hash_algo =
-                                    current_asset_hash_algo.take().ok_or_else(|| {
-                                        ImfError::MissingElement("Hash algorithm".to_string())
-                                    })?;
-                                let size = current_asset_size.take().ok_or_else(|| {
-                                    ImfError::MissingElement("Asset Size".to_string())
-                                })?;
-                                let asset_type = current_asset_type.take().ok_or_else(|| {
-                                    ImfError::MissingElement("Asset Type".to_string())
-                                })?;
-
-                                let mut asset =
-                                    Asset::new(asset_id, hash, hash_algo, size, asset_type);
-                                asset.annotation = current_asset_annotation.clone();
-                                asset.original_filename = current_asset_filename.clone();
-
-                                assets.push(asset);
-                                in_asset = false;
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        // Top-level elements
-                        match element_name.as_str() {
-                            "Id" => id = Some(Self::parse_uuid(&text_buffer)?),
-                            "Annotation" => annotation = Some(text_buffer.clone()),
-                            "IssueDate" => {
-                                issue_date = Some(
-                                    DateTime::parse_from_rfc3339(&text_buffer)
-                                        .map_err(|e| {
-                                            ImfError::InvalidStructure(format!(
-                                                "Invalid IssueDate: {e}"
-                                            ))
-                                        })?
-                                        .with_timezone(&Utc),
-                                );
-                            }
-                            "Issuer" => issuer = Some(text_buffer.clone()),
-                            "Creator" => creator = Some(text_buffer.clone()),
-                            "IconId" => icon_id = Some(Self::parse_uuid(&text_buffer)?),
-                            "GroupId" => group_id = Some(Self::parse_uuid(&text_buffer)?),
-                            _ => {}
-                        }
-                    }
-
-                    text_buffer.clear();
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => return Err(ImfError::XmlError(format!("XML parse error: {e}"))),
-                _ => {}
-            }
-            buf.clear();
+        #[derive(Default)]
+        struct Draft {
+            id: Option<Uuid>,
+            annotation: Option<String>,
+            hash: Option<String>,
+            algorithm: Option<HashAlgorithm>,
+            size: Option<u64>,
+            asset_type: Option<String>,
+            filename: Option<String>,
+        }
+        fn need<T>(value: Option<T>, what: &str) -> ImfResult<T> {
+            value.ok_or_else(|| ImfError::MissingElement(what.to_string()))
         }
 
-        // Build PKL
-        let id = id.ok_or_else(|| ImfError::MissingElement("Id".to_string()))?;
+        let mut id = None;
+        let mut annotation = None;
+        let mut issue_date = None;
+        let mut issuer = None;
+        let mut creator = None;
+        let mut icon_id = None;
+        let mut group_id = None;
+        let mut assets: Vec<Asset> = Vec::new();
+        let mut draft = Draft::default();
 
-        let mut pkl = PackingList::new(id);
-        pkl.annotation = annotation;
-        pkl.issue_date = issue_date.unwrap_or_else(Utc::now);
-        pkl.issuer = issuer;
-        pkl.creator = creator;
-        pkl.icon_id = icon_id;
-        pkl.group_id = group_id;
-        pkl.assets = assets;
+        walk(reader, |step| {
+            match step {
+                Step::Start(["PackingList", "AssetList", "Asset"], _) => draft = Draft::default(),
+                // `HashAlgorithm Algorithm="…"` is what the schema has; `Hash algorithm="…"` is what
+                // earlier versions of this crate wrote.
+                Step::Start(
+                    ["PackingList", "AssetList", "Asset", "HashAlgorithm" | "Hash"],
+                    element,
+                ) => {
+                    for attribute in element.attributes().flatten() {
+                        if attribute
+                            .key
+                            .local_name()
+                            .as_ref()
+                            .eq_ignore_ascii_case(b"algorithm")
+                        {
+                            let name = String::from_utf8_lossy(&attribute.value);
+                            draft.algorithm = Some(HashAlgorithm::from_str(name.trim())?);
+                        }
+                    }
+                }
+                Step::Start(..) => {}
+                Step::End(["PackingList", "AssetList", "Asset"], _) => {
+                    let draft = std::mem::take(&mut draft);
+                    // Without an algorithm the digest is SHA-1.
+                    let algorithm = draft.algorithm.unwrap_or(HashAlgorithm::Sha1);
+                    let written = need(draft.hash, "Asset Hash")?;
+                    let hash = algorithm.normalize(&written).ok_or_else(|| {
+                        ImfError::InvalidStructure(format!(
+                            "Hash {written} is not a {} digest",
+                            algorithm.as_str()
+                        ))
+                    })?;
+                    let mut asset = Asset::new(
+                        need(draft.id, "Asset Id")?,
+                        hash,
+                        algorithm,
+                        need(draft.size, "Asset Size")?,
+                        need(draft.asset_type, "Asset Type")?,
+                    );
+                    asset.annotation = draft.annotation;
+                    asset.original_filename = draft.filename;
+                    assets.push(asset);
+                }
+                Step::End(["PackingList", "AssetList", "Asset", name], text) => match *name {
+                    "Id" => draft.id = Some(parse_uuid(text)?),
+                    "AnnotationText" | "Annotation" => draft.annotation = Some(text.to_string()),
+                    "Hash" => draft.hash = Some(text.to_string()),
+                    "Size" => draft.size = Some(parse_number(text, "size")?),
+                    "Type" => draft.asset_type = Some(text.to_string()),
+                    "OriginalFileName" => draft.filename = Some(text.to_string()),
+                    _ => {}
+                },
+                Step::End(["PackingList", name], text) => match *name {
+                    "Id" => id = Some(parse_uuid(text)?),
+                    "AnnotationText" | "Annotation" => annotation = Some(text.to_string()),
+                    "IssueDate" => issue_date = Some(parse_date(text)?),
+                    "Issuer" => issuer = Some(text.to_string()),
+                    "Creator" => creator = Some(text.to_string()),
+                    "IconId" => icon_id = Some(parse_uuid(text)?),
+                    "GroupId" => group_id = Some(parse_uuid(text)?),
+                    _ => {}
+                },
+                Step::End(..) => {}
+            }
+            Ok(())
+        })?;
 
-        Ok(pkl)
-    }
-
-    fn parse_uuid(s: &str) -> ImfResult<Uuid> {
-        // Handle URN format: urn:uuid:xxxxx
-        let uuid_str = s.trim().strip_prefix("urn:uuid:").unwrap_or(s);
-        Uuid::parse_str(uuid_str).map_err(|e| ImfError::InvalidUuid(e.to_string()))
+        Ok(PackingList {
+            id: need(id, "Id")?,
+            annotation,
+            issue_date: issue_date.unwrap_or_else(Utc::now),
+            issuer,
+            creator,
+            icon_id,
+            group_id,
+            assets,
+        })
     }
 }
 
@@ -516,7 +493,7 @@ impl PklWriter {
 
         // Root element
         let mut root = BytesStart::new("PackingList");
-        root.push_attribute(("xmlns", "http://www.smpte-ra.org/schemas/429-8/2007/PKL"));
+        root.push_attribute(("xmlns", "http://www.smpte-ra.org/schemas/2067-2/2016/PKL"));
         xml_writer
             .write_event(Event::Start(root))
             .map_err(|e| ImfError::XmlError(format!("Write error: {e}")))?;
@@ -525,7 +502,7 @@ impl PklWriter {
         Self::write_element(&mut xml_writer, "Id", &format!("urn:uuid:{}", pkl.id))?;
 
         if let Some(ref annotation) = pkl.annotation {
-            Self::write_element(&mut xml_writer, "Annotation", annotation)?;
+            Self::write_element(&mut xml_writer, "AnnotationText", annotation)?;
         }
 
         Self::write_element(&mut xml_writer, "IssueDate", &pkl.issue_date.to_rfc3339())?;
@@ -594,28 +571,22 @@ impl PklWriter {
         Self::write_element(writer, "Id", &format!("urn:uuid:{}", asset.id))?;
 
         if let Some(ref annotation) = asset.annotation {
-            Self::write_element(writer, "Annotation", annotation)?;
+            Self::write_element(writer, "AnnotationText", annotation)?;
         }
 
-        // Hash with algorithm attribute
-        let mut hash_elem = BytesStart::new("Hash");
-        hash_elem.push_attribute(("algorithm", asset.hash_algorithm.as_str()));
-        writer
-            .write_event(Event::Start(hash_elem))
-            .map_err(|e| ImfError::XmlError(format!("Write error: {e}")))?;
-        writer
-            .write_event(Event::Text(BytesText::new(&asset.hash)))
-            .map_err(|e| ImfError::XmlError(format!("Write error: {e}")))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("Hash")))
-            .map_err(|e| ImfError::XmlError(format!("Write error: {e}")))?;
-
+        Self::write_element(writer, "Hash", &asset.hash_base64())?;
         Self::write_element(writer, "Size", &asset.size.to_string())?;
         Self::write_element(writer, "Type", &asset.asset_type)?;
 
         if let Some(ref filename) = asset.original_filename {
             Self::write_element(writer, "OriginalFileName", filename)?;
         }
+
+        let mut algorithm = BytesStart::new("HashAlgorithm");
+        algorithm.push_attribute(("Algorithm", asset.hash_algorithm.uri()));
+        writer
+            .write_event(Event::Empty(algorithm))
+            .map_err(|e| ImfError::XmlError(format!("Write error: {e}")))?;
 
         writer
             .write_event(Event::End(BytesEnd::new("Asset")))

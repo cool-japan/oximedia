@@ -17,7 +17,6 @@ workspace = true
 
 [dependencies]
 oximedia-core.workspace = true
-oximedia-audio.workspace = true
 serde = { workspace = true }
 
 [dev-dependencies]

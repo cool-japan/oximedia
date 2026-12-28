@@ -3,10 +3,11 @@
 //! The ASSETMAP provides a mapping between asset UUIDs and their physical
 //! file locations within an IMF package.
 
+use crate::xml_walk::{parse_date, parse_number, parse_uuid, walk, Step};
 use crate::{ImfError, ImfResult};
 use chrono::{DateTime, Utc};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::Writer;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -336,189 +337,97 @@ impl AssetMap {
 struct AssetMapParser;
 
 impl AssetMapParser {
-    #[allow(clippy::too_many_lines)]
     fn parse<R: BufRead>(reader: R) -> ImfResult<AssetMap> {
-        let mut xml_reader = Reader::from_reader(reader);
-        xml_reader.config_mut().trim_text(true);
+        fn need<T>(value: Option<T>, what: &str) -> ImfResult<T> {
+            value.ok_or_else(|| ImfError::MissingElement(what.to_string()))
+        }
 
-        let mut buf = Vec::new();
-        let mut text_buffer = String::new();
-
-        // AssetMap fields
-        let mut id: Option<Uuid> = None;
-        let mut annotation: Option<String> = None;
-        let mut creator: Option<String> = None;
-        let mut volume_count: u32 = 1;
-        let mut issue_date: Option<DateTime<Utc>> = None;
-        let mut issuer: Option<String> = None;
+        let mut id = None;
+        let mut annotation = None;
+        let mut creator = None;
+        let mut volume_count = 1;
+        let mut issue_date = None;
+        let mut issuer = None;
         let mut assets: Vec<Asset> = Vec::new();
 
-        // State for parsing assets
-        let mut in_asset = false;
-        let mut current_asset_id: Option<Uuid> = None;
-        let mut current_asset_annotation: Option<String> = None;
-        let mut current_asset_is_pkl: bool = false;
-        let mut current_chunk_list: Vec<Chunk> = Vec::new();
+        let mut asset_id = None;
+        let mut asset_annotation = None;
+        let mut is_pkl = false;
+        let mut chunks = ChunkList::new();
+        let mut path = None;
+        let mut volume = None;
+        let mut offset = None;
+        let mut length = None;
 
-        // State for parsing chunks
-        let mut in_chunk = false;
-        let mut current_chunk_path: Option<PathBuf> = None;
-        let mut current_chunk_volume: Option<u32> = None;
-        let mut current_chunk_offset: Option<u64> = None;
-        let mut current_chunk_length: Option<u64> = None;
-
-        loop {
-            match xml_reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) => {
-                    let element_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                    text_buffer.clear();
-
-                    match element_name.as_str() {
-                        "Asset" => {
-                            in_asset = true;
-                            current_asset_id = None;
-                            current_asset_annotation = None;
-                            current_asset_is_pkl = false;
-                            current_chunk_list.clear();
-                        }
-                        "Chunk" => {
-                            in_chunk = true;
-                            current_chunk_path = None;
-                            current_chunk_volume = None;
-                            current_chunk_offset = None;
-                            current_chunk_length = None;
-                        }
+        walk(reader, |step| {
+            match step {
+                Step::Start(["AssetMap", "AssetList", "Asset"], _) => {
+                    asset_id = None;
+                    asset_annotation = None;
+                    is_pkl = false;
+                    chunks = ChunkList::new();
+                }
+                Step::Start(["AssetMap", "AssetList", "Asset", "ChunkList", "Chunk"], _) => {
+                    path = None;
+                    volume = None;
+                    offset = None;
+                    length = None;
+                }
+                Step::Start(..) => {}
+                Step::End(["AssetMap", "AssetList", "Asset", "ChunkList", "Chunk", name], text) => {
+                    match *name {
+                        "Path" => path = Some(PathBuf::from(text)),
+                        "VolumeIndex" => volume = Some(parse_number(text, "VolumeIndex")?),
+                        "Offset" => offset = Some(parse_number(text, "Offset")?),
+                        "Length" => length = Some(parse_number(text, "Length")?),
                         _ => {}
                     }
                 }
-                Ok(Event::Text(e)) => {
-                    text_buffer = String::from_utf8_lossy(e.as_ref()).to_string();
+                Step::End(["AssetMap", "AssetList", "Asset", "ChunkList", "Chunk"], _) => {
+                    let mut chunk = Chunk::new(need(path.take(), "Chunk Path")?);
+                    chunk.volume_index = volume;
+                    chunk.offset = offset;
+                    chunk.length = length;
+                    chunks.add_chunk(chunk);
                 }
-                Ok(Event::End(e)) => {
-                    let element_name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-
-                    if in_chunk {
-                        match element_name.as_str() {
-                            "Path" => {
-                                current_chunk_path = Some(PathBuf::from(text_buffer.clone()));
-                            }
-                            "VolumeIndex" => {
-                                current_chunk_volume = Some(text_buffer.parse().map_err(|_| {
-                                    ImfError::InvalidStructure("Invalid VolumeIndex".to_string())
-                                })?);
-                            }
-                            "Offset" => {
-                                current_chunk_offset = Some(text_buffer.parse().map_err(|_| {
-                                    ImfError::InvalidStructure("Invalid Offset".to_string())
-                                })?);
-                            }
-                            "Length" => {
-                                current_chunk_length = Some(text_buffer.parse().map_err(|_| {
-                                    ImfError::InvalidStructure("Invalid Length".to_string())
-                                })?);
-                            }
-                            "Chunk" => {
-                                // Build chunk
-                                let path = current_chunk_path.take().ok_or_else(|| {
-                                    ImfError::MissingElement("Chunk Path".to_string())
-                                })?;
-                                let mut chunk = Chunk::new(path);
-                                if let Some(vol) = current_chunk_volume {
-                                    chunk.set_volume_index(vol);
-                                }
-                                if let Some(offset) = current_chunk_offset {
-                                    chunk.set_offset(offset);
-                                }
-                                if let Some(length) = current_chunk_length {
-                                    chunk.set_length(length);
-                                }
-                                current_chunk_list.push(chunk);
-                                in_chunk = false;
-                            }
-                            _ => {}
-                        }
-                    } else if in_asset {
-                        match element_name.as_str() {
-                            "Id" => {
-                                current_asset_id = Some(Self::parse_uuid(&text_buffer)?);
-                            }
-                            "AnnotationText" => {
-                                current_asset_annotation = Some(text_buffer.clone());
-                            }
-                            "PackingList" => {
-                                current_asset_is_pkl =
-                                    text_buffer.trim().eq_ignore_ascii_case("true");
-                            }
-                            "Asset" => {
-                                // Build asset
-                                let asset_id = current_asset_id.ok_or_else(|| {
-                                    ImfError::MissingElement("Asset Id".to_string())
-                                })?;
-
-                                let mut asset = Asset::new(asset_id, current_asset_is_pkl);
-                                asset.annotation = current_asset_annotation.clone();
-                                for chunk in &current_chunk_list {
-                                    asset.add_chunk(chunk.clone());
-                                }
-                                assets.push(asset);
-                                in_asset = false;
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        // Top-level elements
-                        match element_name.as_str() {
-                            "Id" => id = Some(Self::parse_uuid(&text_buffer)?),
-                            "AnnotationText" => annotation = Some(text_buffer.clone()),
-                            "Creator" => creator = Some(text_buffer.clone()),
-                            "VolumeCount" => {
-                                volume_count = text_buffer.parse().map_err(|_| {
-                                    ImfError::InvalidStructure("Invalid VolumeCount".to_string())
-                                })?;
-                            }
-                            "IssueDate" => {
-                                issue_date = Some(
-                                    DateTime::parse_from_rfc3339(&text_buffer)
-                                        .map_err(|e| {
-                                            ImfError::InvalidStructure(format!(
-                                                "Invalid IssueDate: {e}"
-                                            ))
-                                        })?
-                                        .with_timezone(&Utc),
-                                );
-                            }
-                            "Issuer" => issuer = Some(text_buffer.clone()),
-                            _ => {}
-                        }
+                Step::End(["AssetMap", "AssetList", "Asset", name], text) => match *name {
+                    "Id" => asset_id = Some(parse_uuid(text)?),
+                    "AnnotationText" => asset_annotation = Some(text.to_string()),
+                    // An `xs:boolean`. Older ASSETMAPs mark the packing list with an empty element.
+                    "PackingList" => {
+                        is_pkl = matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "");
                     }
-
-                    text_buffer.clear();
+                    _ => {}
+                },
+                Step::End(["AssetMap", "AssetList", "Asset"], _) => {
+                    let mut asset = Asset::new(need(asset_id.take(), "Asset Id")?, is_pkl);
+                    asset.annotation = asset_annotation.take();
+                    asset.chunk_list = std::mem::take(&mut chunks);
+                    assets.push(asset);
                 }
-                Ok(Event::Eof) => break,
-                Err(e) => return Err(ImfError::XmlError(format!("XML parse error: {e}"))),
-                _ => {}
+                Step::End(["AssetMap", name], text) => match *name {
+                    "Id" => id = Some(parse_uuid(text)?),
+                    "AnnotationText" => annotation = Some(text.to_string()),
+                    "Creator" => creator = Some(text.to_string()),
+                    "VolumeCount" => volume_count = parse_number(text, "VolumeCount")?,
+                    "IssueDate" => issue_date = Some(parse_date(text)?),
+                    "Issuer" => issuer = Some(text.to_string()),
+                    _ => {}
+                },
+                Step::End(..) => {}
             }
-            buf.clear();
-        }
+            Ok(())
+        })?;
 
-        // Build AssetMap
-        let id = id.ok_or_else(|| ImfError::MissingElement("Id".to_string()))?;
-
-        let mut asset_map = AssetMap::new(id);
-        asset_map.annotation = annotation;
-        asset_map.creator = creator;
-        asset_map.volume_count = volume_count;
-        asset_map.issue_date = issue_date.unwrap_or_else(Utc::now);
-        asset_map.issuer = issuer;
-        asset_map.assets = assets;
-
-        Ok(asset_map)
-    }
-
-    fn parse_uuid(s: &str) -> ImfResult<Uuid> {
-        // Handle URN format: urn:uuid:xxxxx
-        let uuid_str = s.trim().strip_prefix("urn:uuid:").unwrap_or(s);
-        Uuid::parse_str(uuid_str).map_err(|e| ImfError::InvalidUuid(e.to_string()))
+        Ok(AssetMap {
+            id: need(id, "Id")?,
+            annotation,
+            creator,
+            volume_count,
+            issue_date: issue_date.unwrap_or_else(Utc::now),
+            issuer,
+            assets,
+        })
     }
 }
 
